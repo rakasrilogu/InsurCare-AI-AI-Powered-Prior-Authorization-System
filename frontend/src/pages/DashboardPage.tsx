@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Clock, CheckCircle2, XCircle, AlertTriangle, TrendingUp, FileText, ArrowRight, Loader2, Shield, Building2, AlertCircle, Upload, Eye, Bell, Filter } from 'lucide-react';
+import {
+  Clock, CheckCircle2, XCircle, AlertTriangle, TrendingUp, FileText,
+  ArrowRight, Loader2, Shield, Building2, AlertCircle, Upload, Eye,
+  Bell, Filter, Activity, Terminal, ShieldAlert,
+} from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { Link } from 'react-router-dom';
 import DashboardLayout from '@/components/DashboardLayout';
@@ -8,6 +12,7 @@ import StatusBadge from '@/components/StatusBadge';
 import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
+import LiveAgentPanel from '@/components/LiveAgentPanel';
 
 const WELCOME: Record<string, { title: string; subtitle: (u: any) => string; icon: any; color: string }> = {
   hospital: {
@@ -32,7 +37,7 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('all');
 
-  useEffect(() => {
+  const fetchDashboardData = () => {
     Promise.all([
       api.listRequests(),
       api.analytics(),
@@ -49,6 +54,13 @@ export default function DashboardPage() {
       })
       .catch(console.error)
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    fetchDashboardData();
+    // Auto-poll every 5 seconds to keep dashboard claims, review queue, and stats real-time
+    const interval = setInterval(fetchDashboardData, 5000);
+    return () => clearInterval(interval);
   }, []);
 
   const role = user?.role || 'hospital';
@@ -257,6 +269,13 @@ export default function DashboardPage() {
                   {(disputed + appeals) > 0 && <StatCard title="Disputes/Appeals" value={disputed + appeals} icon={ShieldAlert} />}
                 </div>
 
+                {/* ── LIVE AGENT PANEL & REAL-TIME TRACE FOR INSURERS ── */}
+                <LiveAgentPanel
+                  allowSelectClaim={true}
+                  compact={true}
+                  title="Live AI Agent Pipeline & Terminal Trace"
+                />
+
                 {/* Review Queue */}
                 {reviewQueue.length > 0 && (
                   <div className="bg-card rounded-2xl p-6 shadow-card">
@@ -281,11 +300,18 @@ export default function DashboardPage() {
                               {req.status === 'appeal_submitted' ? ' · APPEAL' : ''}
                             </p>
                           </div>
-                          <Link to={`/result/${req.id}`}>
-                            <Button size="sm" className="gradient-accent text-secondary-foreground border-0 gap-1 ml-4">
-                              Review <ArrowRight className="w-3.5 h-3.5" />
-                            </Button>
-                          </Link>
+                          <div className="flex items-center gap-2 ml-4">
+                            <Link to={`/pipeline/${req.id}`}>
+                              <Button size="sm" variant="outline" className="gap-1 border-secondary/30 text-secondary hover:bg-secondary/10 text-xs">
+                                <Terminal className="w-3.5 h-3.5" /> Live Logs
+                              </Button>
+                            </Link>
+                            <Link to={`/result/${req.id}`}>
+                              <Button size="sm" className="gradient-accent text-secondary-foreground border-0 gap-1 text-xs">
+                                Review <ArrowRight className="w-3.5 h-3.5" />
+                              </Button>
+                            </Link>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -329,11 +355,15 @@ export default function DashboardPage() {
               </div>
               {filtered.length === 0 ? (
                 <div className="p-12 text-center text-muted-foreground text-sm">
-                  {total === 0
-                    ? isHospital
-                      ? <span>No requests yet. <Link to="/submit" className="text-secondary font-medium hover:underline">Submit your first PA →</Link></span>
-                      : 'No claims submitted to your company yet.'
-                    : 'No requests match your filter.'}
+                  {total === 0 ? (
+                    isHospital ? (
+                      <span>No requests yet. <Link to="/submit" className="text-secondary font-medium hover:underline">Submit your first PA →</Link></span>
+                    ) : (
+                      'No claims submitted to your company yet.'
+                    )
+                  ) : (
+                    'No requests match your filter.'
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -356,9 +386,16 @@ export default function DashboardPage() {
                           <td className="px-6 py-4 text-sm text-foreground">{req.procedure_name}</td>
                           <td className="px-6 py-4"><StatusBadge status={req.status} /></td>
                           <td className="px-6 py-4">
-                            <Link to={`/result/${req.id}`} className="inline-flex items-center gap-1 text-xs text-secondary font-medium hover:underline">
-                              <Eye className="w-3.5 h-3.5" /> View
-                            </Link>
+                            <div className="flex items-center gap-3">
+                              <Link to={`/result/${req.id}`} className="inline-flex items-center gap-1 text-xs text-secondary font-medium hover:underline">
+                                <Eye className="w-3.5 h-3.5" /> View
+                              </Link>
+                              {isInsurer && (
+                                <Link to={`/pipeline/${req.id}`} className="inline-flex items-center gap-1 text-xs text-purple-600 dark:text-purple-400 font-medium hover:underline">
+                                  <Terminal className="w-3.5 h-3.5" /> Live Logs
+                                </Link>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}

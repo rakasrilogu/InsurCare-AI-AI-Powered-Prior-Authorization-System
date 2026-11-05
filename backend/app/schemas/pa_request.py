@@ -23,7 +23,7 @@ class PARequestCreate(BaseModel):
     diagnosis_code_icd10: Optional[str] = None
     secondary_diagnoses_icd10: list[str] = []
     clinical_justification: str
-    documents: list[str] = []
+    documents: list[Any] = []
 
 class AgentRunOut(BaseModel):
     id: int
@@ -59,7 +59,7 @@ class PARequestOut(BaseModel):
     diagnosis_code_icd10: str | None = None
     secondary_diagnoses_icd10: list[str] = []
     clinical_justification: str
-    documents: list[str]
+    documents: list[Any] = []
     status: str
     decision: str | None
     confidence_score: float | None

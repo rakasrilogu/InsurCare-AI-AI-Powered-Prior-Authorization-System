@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Eye, Search, Loader2, RefreshCw } from 'lucide-react';
+import { Eye, Search, Loader2, RefreshCw, Terminal } from 'lucide-react';
 import DashboardLayout from '@/components/DashboardLayout';
 import StatusBadge from '@/components/StatusBadge';
 import { Input } from '@/components/ui/input';
@@ -128,9 +128,9 @@ export default function RequestsPage() {
                         <Link to={`/request/${req.id}`} className="inline-flex items-center gap-1 text-xs text-secondary font-medium hover:underline">
                           <Eye className="w-3.5 h-3.5" /> View
                         </Link>
-                        {isInsurer && req.status === 'processing' && (
-                          <Link to={`/pipeline/${req.id}`} className="inline-flex items-center gap-1 text-xs text-warning font-medium hover:underline">
-                            Live
+                        {isInsurer && (
+                          <Link to={`/pipeline/${req.id}`} className="inline-flex items-center gap-1 text-xs text-purple-600 dark:text-purple-400 font-medium hover:underline">
+                            <Terminal className="w-3.5 h-3.5" /> Logs
                           </Link>
                         )}
                       </td>

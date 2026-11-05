@@ -32,9 +32,9 @@ for u in USERS:
     if not existing:
         user = User(**u, hashed_password=hash_password("demo1234"))
         db.add(user); db.commit(); db.refresh(user)
-        print(f"✓ Created: {u['email']} / demo1234  [{u['role']}]")
+        print(f"[Created] {u['email']} / demo1234  [{u['role']}]")
     else:
-        print(f"✓ Exists:  {u['email']} [{u['role']}]")
+        print(f"[Exists]  {u['email']} [{u['role']}]")
     if u["role"] == "admin":
         admin_user = db.query(User).filter(User.email == u["email"]).first()
 
@@ -59,9 +59,9 @@ r1 = PARequest(
     documents=["xray_report.pdf", "physio_notes.pdf", "ortho_referral.pdf"],
 )
 db.add(r1); db.commit(); db.refresh(r1)
-print(f"\n⏳ Running pipeline for {r1.request_code} (Priya Sharma — Knee Replacement)...")
+print(f"\nRunning pipeline for {r1.request_code} (Priya Sharma -- Knee Replacement)...")
 run_pipeline(db, r1); db.refresh(r1)
-print(f"✓ {r1.request_code}: {r1.decision} | ₹{r1.approved_amount_inr or 0:,.0f} | {r1.status}")
+print(f"Result {r1.request_code}: {r1.decision} | INR {r1.approved_amount_inr or 0:,.0f} | {r1.status}")
 
 # PA Request 2 — should DENY (cosmetic dental, Bajaj excludes it)
 r2 = PARequest(
@@ -79,16 +79,16 @@ r2 = PARequest(
     documents=[],
 )
 db.add(r2); db.commit(); db.refresh(r2)
-print(f"\n⏳ Running pipeline for {r2.request_code} (Meera Joshi — Dental Implant)...")
+print(f"\nRunning pipeline for {r2.request_code} (Meera Joshi -- Dental Implant)...")
 run_pipeline(db, r2); db.refresh(r2)
-print(f"✓ {r2.request_code}: {r2.decision} | ₹{r2.approved_amount_inr or 0:,.0f} | {r2.status}")
+print(f"Result {r2.request_code}: {r2.decision} | INR {r2.approved_amount_inr or 0:,.0f} | {r2.status}")
 
 db.close()
 print("""
-✅ Seed complete.
+[Seed Complete]
 
 Demo logins:
-  admin@insurcare.ai   / demo1234  → Can submit PA requests
-  doctor@insurcare.ai  / demo1234  → Sees patient results (Apollo Hospitals)
-  insurer@insurcare.ai / demo1234  → Sees Star Health claims only
+  admin@insurcare.ai   / demo1234  -> Can submit PA requests
+  doctor@insurcare.ai  / demo1234  -> Sees patient results (Apollo Hospitals)
+  insurer@insurcare.ai / demo1234  -> Sees Star Health claims only
 """)

@@ -63,7 +63,7 @@ def signup(data: SignupIn, db: Session = Depends(get_db)):
         email=data.email,
         full_name=data.full_name,
         role=data.role,
-        can_submit=data.can_submit,
+        can_submit=True if data.role == "hospital" else data.can_submit,
         hospital=data.hospital,
         company_name=data.company_name,
         specialization=data.specialization,

@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   CheckCircle2, XCircle, AlertTriangle, IndianRupee, ShieldCheck,
   FileText, ArrowLeft, Loader2, TrendingUp, AlertCircle, ArrowRight,
-  ClipboardList, Phone, Clock, ShieldAlert, ThumbsUp
+  ClipboardList, Phone, Clock, ShieldAlert, ThumbsUp, Terminal
 } from 'lucide-react';
 import DashboardLayout from '@/components/DashboardLayout';
 import { Button } from '@/components/ui/button';
@@ -251,20 +251,29 @@ export default function ResultPage() {
   return (
     <DashboardLayout>
       <div className="max-w-4xl mx-auto space-y-6 animate-slide-up pb-10">
-        <Link to="/requests" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
-          <ArrowLeft className="w-4 h-4" /> Back to All Requests
-        </Link>
-        {!isProcessing && (
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <Link to="/requests" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+            <ArrowLeft className="w-4 h-4" /> Back to All Requests
+          </Link>
           <div className="flex items-center gap-2">
-            <span className={`text-xs font-medium px-3 py-1 rounded-full ${
-              isInsurer
-                ? 'bg-purple-500/10 text-purple-600 border border-purple-500/20'
-                : 'bg-blue-500/10 text-blue-600 border border-blue-500/20'
-            }`}>
-              {isInsurer ? 'Insurer View — Full Detail' : 'Hospital View — Summary'}
-            </span>
+            {!isProcessing && (
+              <span className={`text-xs font-medium px-3 py-1 rounded-full ${
+                isInsurer
+                  ? 'bg-purple-500/10 text-purple-600 border border-purple-500/20'
+                  : 'bg-blue-500/10 text-blue-600 border border-blue-500/20'
+              }`}>
+                {isInsurer ? 'Insurer View — Full Detail' : 'Hospital View — Summary'}
+              </span>
+            )}
+            {isInsurer && (
+              <Link to={`/pipeline/${req.id}`}>
+                <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs text-purple-600 dark:text-purple-400 border-purple-500/30 hover:bg-purple-500/10">
+                  <Terminal className="w-3.5 h-3.5" /> Inspect Live Agent Logs
+                </Button>
+              </Link>
+            )}
           </div>
-        )}
+        </div>
 
         {/* ── Processing State ── */}
         {isProcessing && (
@@ -274,7 +283,9 @@ export default function ResultPage() {
               <Loader2 className="w-12 h-12 animate-spin text-secondary mx-auto mb-4" />
               <h2 className="text-xl font-bold text-foreground mb-2">Processing Your Request</h2>
               <p className="text-muted-foreground text-sm">
-                {isInsurer ? 'AI pipeline is analysing the PA request.' : 'Your request is being processed by our AI system.'}
+                {isInsurer
+                  ? '7-Agent AI pipeline is actively analyzing and adjudicating the PA request.'
+                  : 'Your request is undergoing automated prior authorization review with your insurance provider.'}
               </p>
             </div>
             <div ref={agentListRef} className="space-y-3 max-w-md mx-auto">
@@ -313,6 +324,15 @@ export default function ResultPage() {
                 );
               })}
             </div>
+            {isInsurer && (
+              <div className="text-center mt-6">
+                <Link to={`/pipeline/${req.id}`}>
+                  <Button className="gradient-accent text-secondary-foreground gap-2 text-xs">
+                    <Terminal className="w-4 h-4" /> Open Full Terminal Log Stream
+                  </Button>
+                </Link>
+              </div>
+            )}
           </motion.div>
         )}
 
