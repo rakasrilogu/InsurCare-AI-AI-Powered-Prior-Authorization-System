@@ -1,7 +1,7 @@
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, FilePlus, List, Activity,
-  BarChart3, MessageSquare, LogOut, Brain,
+  MessageSquare, LogOut, Brain,
   Building2, Shield, ScrollText,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
@@ -12,20 +12,17 @@ const NAV: Record<string, { label: string; path: string; icon: any; pulse?: bool
     { label: 'Dashboard',     path: '/dashboard',      icon: LayoutDashboard },
     { label: 'New PA Request',path: '/submit',          icon: FilePlus, pulse: true },
     { label: 'All Requests',  path: '/requests',        icon: List },
-    { label: 'Analytics',     path: '/analytics',       icon: BarChart3 },
     { label: 'AI Assistant',  path: '/chat',            icon: MessageSquare },
   ],
   hospital_viewer: [
     { label: 'Dashboard',     path: '/dashboard',      icon: LayoutDashboard },
     { label: 'Patient Results',path: '/requests',       icon: List },
-    { label: 'Analytics',     path: '/analytics',       icon: BarChart3 },
     { label: 'AI Assistant',  path: '/chat',            icon: MessageSquare },
   ],
   insurer: [
     { label: 'Dashboard',     path: '/dashboard',      icon: LayoutDashboard },
     { label: 'Claims',        path: '/requests',        icon: List },
     { label: 'Live Panel',    path: '/agent-tracking',  icon: Activity },
-    { label: 'Analytics',     path: '/analytics',       icon: BarChart3 },
     { label: 'AI Assistant',  path: '/chat',            icon: MessageSquare },
     { label: 'Audit Log',     path: '/audit',           icon: ScrollText },
   ],

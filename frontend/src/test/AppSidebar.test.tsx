@@ -42,7 +42,7 @@ describe("AppSidebar — nav items by role", () => {
     expect(screen.getByText("New PA Request")).toBeInTheDocument();
     expect(screen.getByText("All Requests")).toBeInTheDocument();
     expect(screen.getByText("Dashboard")).toBeInTheDocument();
-    expect(screen.getByText("Analytics")).toBeInTheDocument();
+    expect(screen.queryByText("Analytics")).not.toBeInTheDocument();
     expect(screen.getByText("AI Assistant")).toBeInTheDocument();
   });
 
@@ -59,6 +59,6 @@ describe("AppSidebar — nav items by role", () => {
     expect(screen.queryByText("All Requests")).not.toBeInTheDocument();
     expect(screen.getByText("Claims")).toBeInTheDocument();
     expect(screen.getByText("Dashboard")).toBeInTheDocument();
-    expect(screen.getByText("Analytics")).toBeInTheDocument();
+    expect(screen.queryByText("Analytics")).not.toBeInTheDocument();
   });
 });
