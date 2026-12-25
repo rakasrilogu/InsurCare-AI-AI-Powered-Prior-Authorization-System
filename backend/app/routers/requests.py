@@ -14,6 +14,7 @@ from ..security import get_current_user
 from ..agents.orchestrator import run_pipeline
 from ..services.audit import log_action
 from ..services.events import publish_event
+from ..services.pipeline_queue import enqueue_claim
 
 router = APIRouter(prefix="/api/requests", tags=["requests"])
 
@@ -107,13 +108,7 @@ def _sanitize(data: PARequestCreate) -> PARequestCreate:
 
 
 def _process_in_bg(request_id: int):
-    db = SessionLocal()
-    try:
-        req = db.get(PARequest, request_id)
-        if req:
-            run_pipeline(db, req)
-    finally:
-        db.close()
+    enqueue_claim(request_id)
 
 
 def _scope_response(req, user, summary_only: bool = False) -> PARequestOut:

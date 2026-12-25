@@ -1,6 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models.user import User
 from ..models.pa_request import PARequest
@@ -8,12 +7,12 @@ from ..security import get_current_user
 from ..services.document_verification import verify_document
 from ..services.audit import log_action
 from ..services.events import publish_event
+from ..services.pipeline_queue import enqueue_claim
 
 router = APIRouter(prefix="/api/requests", tags=["documents"])
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
-_PIPELINE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pa-pipeline")
 
 
 @router.post("/{request_id}/verify-documents")
@@ -111,30 +110,17 @@ async def verify_documents(
 
     db.commit()
 
-    # Start the AI pipeline after documents are saved and verified
+    # Enqueue in persistent message queue after documents are saved and verified
     if req.status == "pending":
-        req_id = req.id
         publish_event({
             "type": "agent_update",
-            "request_id": req_id,
+            "request_id": req.id,
             "agent_id": "orchestrator",
             "status": "queued",
             "insurer": req.insurance_provider,
             "user_id": req.user_id,
         })
-
-        def _run_pipeline():
-            from ..database import SessionLocal as _SL
-            from ..agents.orchestrator import run_pipeline as _rp
-            _db = _SL()
-            try:
-                _req = _db.get(PARequest, req_id)
-                if _req:
-                    _rp(_db, _req)
-            finally:
-                _db.close()
-
-        _PIPELINE_EXECUTOR.submit(_run_pipeline)
+        enqueue_claim(req.id)
 
     return {
         "request_id": req.id,

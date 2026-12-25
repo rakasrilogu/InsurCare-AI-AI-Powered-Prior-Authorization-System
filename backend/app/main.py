@@ -8,9 +8,12 @@ from .models.agent_run import AgentRun
 from .models.pa_request import PARequest
 from .models.user import User
 from .models.refresh_token import RefreshToken
+from contextlib import asynccontextmanager
 from .security import create_access_token
 from .logging_config import setup_logging
 from .services.events import subscribe, unsubscribe
+from .services.pipeline_queue import pipeline_pool
+from .services.llm_rate_limiter import llm_rate_limiter
 from .agents.policy_rag import preload_rag
 from jose import jwt, JWTError
 from sqlalchemy import text
@@ -24,13 +27,19 @@ logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="InsurCare AI API", version="1.0.0")
 
-
-@app.on_event("startup")
-def _warm_rag_on_startup():
-    """Pre-warm ChromaDB collection in background so first PA request has no cold-start lag."""
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warm ChromaDB RAG index and start the auto-scaling worker pool."""
     threading.Thread(target=preload_rag, daemon=True, name="rag-warmup").start()
+    pipeline_pool.start()
+    try:
+        yield
+    finally:
+        pipeline_pool.stop(timeout=3.0)
+
+
+app = FastAPI(title="InsurCare AI API", version="1.0.0", lifespan=lifespan)
 
 # ── Request ID middleware for tracing ──────────────────────────────────────────
 @app.middleware("http")
@@ -76,6 +85,8 @@ def health():
         "status": "healthy" if db_ok else "degraded",
         "database": "connected" if db_ok else "unreachable",
         "version": "1.0.0",
+        "queue": pipeline_pool.get_stats(),
+        "llm_rate_limiter": llm_rate_limiter.stats(),
     }
 
 

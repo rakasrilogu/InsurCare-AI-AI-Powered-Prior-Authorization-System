@@ -10,6 +10,16 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # LLM API Rate Limiting (Token Bucket)
+    LLM_RATE_LIMIT_RPS: float = 5.0
+    LLM_RATE_LIMIT_BURST: int = 5
+
+    # Pipeline Queue & Worker Auto-Scaling
+    PIPELINE_MIN_WORKERS: int = 2
+    PIPELINE_MAX_WORKERS: int = 10
+    PIPELINE_SCALE_UP_QUEUE_RATIO: int = 2
+    PIPELINE_JOB_MAX_RETRIES: int = 3
+
     class Config:
         env_file = ".env"
 

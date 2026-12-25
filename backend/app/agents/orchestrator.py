@@ -26,7 +26,7 @@ The LLM is NEVER used to:
 Every decision is deterministic, reproducible, and auditable.
 """
 
-import time, json, re, os
+import time, json, re, os, random
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
@@ -35,6 +35,7 @@ import httpx
 from ..models.pa_request import PARequest
 from ..models.agent_run import AgentRun
 from ..services.events import publish_event
+from ..services.llm_rate_limiter import llm_rate_limiter
 
 FAST_MODEL      = "gemini-2.5-flash"
 REASONING_MODEL = "gemini-2.5-flash"
@@ -92,43 +93,55 @@ def _call_claude(model: str, system: str, user_msg: str, max_tokens: int = 1500,
     models_to_try = [m for m in fallback_models if not (m in seen or seen.add(m))]
 
     last_error: Exception | None = None
+    max_retries_per_model = 2
     for attempt, m_name in enumerate(models_to_try):
         cur_url = f"{API_BASE}/{m_name}:generateContent"
-        try:
-            if attempt > 0:
-                retry_msg = f"Trying fallback model {m_name}..."
-                if log_sink is not None:
-                    log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": retry_msg})
-                elif db and request_id and agent_id:
-                    _log_progress(db, request_id, agent_id, retry_msg)
+        if attempt > 0:
+            retry_msg = f"Trying fallback model {m_name}..."
+            if log_sink is not None:
+                log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": retry_msg})
+            elif db and request_id and agent_id:
+                _log_progress(db, request_id, agent_id, retry_msg)
 
-            r = _HTTP_CLIENT.post(
-                cur_url,
-                params={"key": key},
-                json={
-                    "system_instruction": {"parts": [{"text": system}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-                    "generationConfig": {"maxOutputTokens": max_tokens},
-                },
-                headers={"content-type": "application/json"},
-            )
-            r.raise_for_status()
-            data = r.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        except httpx.HTTPStatusError as e:
-            last_error = e
-            if e.response.status_code == 429:
-                time.sleep(0.5)
-            elif e.response.status_code in (400, 401, 403):
-                # Auth or payload error won't be fixed by trying another model
+        for retry_idx in range(max_retries_per_model + 1):
+            if not llm_rate_limiter.acquire(timeout=30.0):
+                raise RuntimeError("LLM rate limiter timeout — API capacity saturated.")
+            try:
+                r = _HTTP_CLIENT.post(
+                    cur_url,
+                    params={"key": key},
+                    json={
+                        "system_instruction": {"parts": [{"text": system}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+                        "generationConfig": {"maxOutputTokens": max_tokens},
+                    },
+                    headers={"content-type": "application/json"},
+                )
+                r.raise_for_status()
+                data = r.json()
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+            except httpx.HTTPStatusError as e:
+                last_error = e
+                code = e.response.status_code
+                if code in (400, 401, 403):
+                    # Payload or auth error won't be fixed by retrying
+                    raise RuntimeError(f"Gemini API non-retryable error ({code}): {e}") from e
+                if code in (429, 500, 502, 503, 504) and retry_idx < max_retries_per_model:
+                    retry_after = e.response.headers.get("Retry-After")
+                    delay = float(retry_after) if retry_after and retry_after.isdigit() else (0.5 * (2 ** retry_idx) + random.uniform(0.05, 0.25))
+                    time.sleep(min(delay, 5.0))
+                    continue
                 break
-            else:
-                time.sleep(0.15)
-        except Exception as e:
-            last_error = e
-            if attempt < len(models_to_try) - 1:
-                time.sleep(0.15)
-    raise RuntimeError(f"Gemini API failed after {len(models_to_try)} attempt(s): {last_error}")
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                last_error = e
+                if retry_idx < max_retries_per_model:
+                    time.sleep(0.4 * (2 ** retry_idx) + random.uniform(0.05, 0.2))
+                    continue
+                break
+            except Exception as e:
+                last_error = e
+                break
+    raise RuntimeError(f"Gemini API failed after retries: {last_error}")
 
 
 
