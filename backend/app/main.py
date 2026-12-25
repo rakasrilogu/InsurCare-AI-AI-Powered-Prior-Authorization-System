@@ -10,10 +10,13 @@ from .models.user import User
 from .models.refresh_token import RefreshToken
 from .security import create_access_token
 from .logging_config import setup_logging
+from .services.events import subscribe, unsubscribe
+from .agents.policy_rag import preload_rag
 from jose import jwt, JWTError
 from sqlalchemy import text
 import asyncio
 import logging
+import threading
 import uuid
 
 setup_logging()
@@ -22,6 +25,12 @@ logger = logging.getLogger(__name__)
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="InsurCare AI API", version="1.0.0")
+
+
+@app.on_event("startup")
+def _warm_rag_on_startup():
+    """Pre-warm ChromaDB collection in background so first PA request has no cold-start lag."""
+    threading.Thread(target=preload_rag, daemon=True, name="rag-warmup").start()
 
 # ── Request ID middleware for tracing ──────────────────────────────────────────
 @app.middleware("http")
@@ -70,10 +79,10 @@ def health():
     }
 
 
-# Track active WebSocket connections to prevent DB overload
+# Track active WebSocket connections to prevent resource exhaustion
 _active_ws_connections: int = 0
-_MAX_WS_CONNECTIONS: int = 20  # At 1 query/3s each, this caps at 400 DB queries/min
-_WS_POLL_INTERVAL: float = 3.0
+_MAX_WS_CONNECTIONS: int = 50
+_WS_HEARTBEAT_INTERVAL: float = 25.0
 
 
 @app.websocket("/ws/agent-runs")
@@ -97,6 +106,8 @@ async def websocket_agent_runs(websocket: WebSocket, token: str = Query(...)):
         if user.role != "insurer":
             await websocket.close(code=1008, reason="Agent tracking is restricted to insurer users")
             return
+        insurer_company = user.company_name
+        user_email = user.email
     finally:
         db_auth.close()
 
@@ -106,69 +117,131 @@ async def websocket_agent_runs(websocket: WebSocket, token: str = Query(...)):
         return
 
     _active_ws_connections += 1
-    logger.debug("WebSocket connected (active: %d) user=%s role=%s", _active_ws_connections, user.email, user.role)
+    logger.debug("WebSocket connected (active: %d) user=%s", _active_ws_connections, user_email)
+
+    loop = asyncio.get_running_loop()
+    q = subscribe(loop)
 
     try:
         await websocket.accept()
-        consecutive_errors = 0
 
+        # Send initial snapshot once on connect
+        db = SessionLocal()
+        try:
+            query = db.query(AgentRun).join(PARequest, AgentRun.request_id == PARequest.id)
+            if insurer_company:
+                query = query.filter(PARequest.insurance_provider == insurer_company)
+            else:
+                query = query.filter(False)
+            runs = query.order_by(AgentRun.started_at.desc()).limit(20).all()
+            snapshot = [
+                {
+                    "id": r.id,
+                    "request_id": r.request_id,
+                    "agent_id": r.agent_id,
+                    "status": r.status,
+                    "confidence": r.confidence,
+                    "duration_ms": r.duration_ms,
+                }
+                for r in runs
+            ]
+        finally:
+            db.close()
+
+        await websocket.send_json({"type": "snapshot", "runs": snapshot})
+
+        # Push real-time events without periodic DB polling
         while True:
-            db = SessionLocal()
             try:
-                query = db.query(AgentRun).join(PARequest, AgentRun.request_id == PARequest.id)
-
-                if user.role == "hospital":
-                    if user.hospital:
-                        hospital_user_ids = [
-                            u.id for u in db.query(User).filter(
-                                User.role == "hospital",
-                                User.hospital == user.hospital
-                            ).all()
-                        ]
-                        query = query.filter(PARequest.user_id.in_(hospital_user_ids)) if hospital_user_ids else query.filter(False)
-                    else:
-                        query = query.filter(False)
-                elif user.role == "insurer":
-                    if user.company_name:
-                        query = query.filter(PARequest.insurance_provider == user.company_name)
-                    else:
-                        query = query.filter(False)
-
-                runs = query.order_by(AgentRun.started_at.desc()).limit(20).all()
-                payload = [
-                    {
-                        "id": r.id,
-                        "request_id": r.request_id,
-                        "agent_id": r.agent_id,
-                        "status": r.status,
-                        "confidence": r.confidence,
-                        "duration_ms": r.duration_ms,
-                    }
-                    for r in runs
-                ]
-                await websocket.send_json(payload)
-                consecutive_errors = 0
+                evt = await asyncio.wait_for(q.get(), timeout=_WS_HEARTBEAT_INTERVAL)
+                evt_insurer = evt.get("insurer")
+                if insurer_company and evt_insurer == insurer_company:
+                    await websocket.send_json(evt)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
             except WebSocketDisconnect:
                 break
-            except Exception as e:
-                consecutive_errors += 1
-                logger.warning("WebSocket poll error #%d: %s", consecutive_errors, e)
-                if consecutive_errors >= 5:
-                    logger.error("WebSocket closing after %d consecutive errors", consecutive_errors)
-                    break
-                backoff = min(30.0, _WS_POLL_INTERVAL * (2 ** (consecutive_errors - 1)))
-                await asyncio.sleep(backoff)
-                continue
-            finally:
-                db.close()
-
-            await asyncio.sleep(_WS_POLL_INTERVAL)
-
     except Exception:
         pass
     finally:
+        unsubscribe(loop, q)
         _active_ws_connections -= 1
         logger.debug("WebSocket disconnected (active: %d)", _active_ws_connections)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@app.websocket("/ws/request-status/{request_id}")
+async def websocket_request_status(websocket: WebSocket, request_id: int, token: str = Query(...)):
+    """Lightweight status stream for both hospital and insurer owners of a request (no insurer-only fields)."""
+    global _active_ws_connections
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        user_id = int(payload.get("sub", 0))
+    except JWTError:
+        await websocket.close(code=1008, reason="Invalid token")
+        return
+
+    db_auth = SessionLocal()
+    try:
+        user = db_auth.query(User).filter(User.id == user_id).first()
+        req = db_auth.get(PARequest, request_id)
+        if not user or not req:
+            await websocket.close(code=1008, reason="Not found")
+            return
+        if user.role == "hospital":
+            if not user.hospital:
+                await websocket.close(code=1008, reason="Access denied")
+                return
+            hospital_user_ids = {
+                u.id for u in db_auth.query(User).filter(
+                    User.role == "hospital", User.hospital == user.hospital
+                ).all()
+            }
+            if req.user_id not in hospital_user_ids:
+                await websocket.close(code=1008, reason="Access denied")
+                return
+        elif user.role == "insurer":
+            if req.insurance_provider != user.company_name:
+                await websocket.close(code=1008, reason="Access denied")
+                return
+        else:
+            await websocket.close(code=1008, reason="Access denied")
+            return
+    finally:
+        db_auth.close()
+
+    if _active_ws_connections >= _MAX_WS_CONNECTIONS:
+        await websocket.close(code=1008, reason="Too many concurrent connections")
+        return
+
+    _active_ws_connections += 1
+    loop = asyncio.get_running_loop()
+    q = subscribe(loop)
+    try:
+        await websocket.accept()
+        while True:
+            try:
+                evt = await asyncio.wait_for(q.get(), timeout=_WS_HEARTBEAT_INTERVAL)
+                if evt.get("request_id") == request_id:
+                    await websocket.send_json({
+                        "type": "status_update",
+                        "request_id": request_id,
+                        "agent_id": evt.get("agent_id"),
+                        "status": evt.get("status"),
+                        "request_status": evt.get("request_status"),
+                    })
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
+            except WebSocketDisconnect:
+                break
+    except Exception:
+        pass
+    finally:
+        unsubscribe(loop, q)
+        _active_ws_connections -= 1
         try:
             await websocket.close()
         except Exception:

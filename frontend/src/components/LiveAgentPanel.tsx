@@ -174,8 +174,11 @@ export default function LiveAgentPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [done, setDone] = useState(false);
   const [activeTab, setActiveTab] = useState('all');
+  const [wsConnected, setWsConnected] = useState(false);
   const pillsRef = useRef<HTMLDivElement>(null);
   const userPinnedRef = useRef(false);
+  const requestsListRef = useRef<any[]>([]);
+  useEffect(() => { requestsListRef.current = requestsList; }, [requestsList]);
 
   // Synchronize internal selection with prop
   useEffect(() => {
@@ -245,10 +248,10 @@ export default function LiveAgentPanel({
     }
   }, [selectedId, fetchRequest]);
 
-  // WebSocket real-time updates for instant live streaming
+  // WebSocket real-time updates for instant live streaming (event-driven, no listRequests storm)
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    if (!token) return;
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
+    if (!token || typeof WebSocket === 'undefined') return;
 
     const wsBase = (import.meta.env.VITE_API_URL || 'http://localhost:8000')
       .replace('http://', 'ws://')
@@ -257,39 +260,58 @@ export default function LiveAgentPanel({
     let socket: WebSocket | null = null;
     try {
       socket = new WebSocket(`${wsBase}/ws/agent-runs?token=${encodeURIComponent(token)}`);
-      socket.onmessage = () => {
-        // Trigger live refresh when agent runs update
-        loadClaimsList(!userPinnedRef.current);
-        if (selectedId) {
-          fetchRequest();
+      socket.onopen = () => setWsConnected(true);
+      socket.onclose = () => setWsConnected(false);
+      socket.onerror = () => setWsConnected(false);
+      socket.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data?.type === 'ping') return;
+          if (data?.type === 'agent_update') {
+            const evtReqId = data.request_id;
+            const known = requestsListRef.current.some((r: any) => String(r.id) === String(evtReqId));
+            if (!known || (!userPinnedRef.current && evtReqId && String(evtReqId) !== String(selectedId))) {
+              loadClaimsList(!userPinnedRef.current);
+            }
+            if (selectedId && String(evtReqId) === String(selectedId)) {
+              fetchRequest();
+            }
+            return;
+          }
+          if (data?.type === 'snapshot' && selectedId) {
+            fetchRequest();
+          }
+        } catch {
+          if (selectedId) fetchRequest();
         }
       };
-    } catch (e) {
-      // WS fallback to polling
+    } catch {
+      setWsConnected(false);
     }
 
     return () => {
+      setWsConnected(false);
       if (socket) {
         try { socket.close(); } catch {}
       }
     };
   }, [loadClaimsList, fetchRequest, selectedId]);
 
-  // Fast polling loop while current claim is running (processing / pending)
+  // Fallback polling only when WebSocket is disconnected and current claim is running
   useEffect(() => {
-    if (!selectedId || done) return;
+    if (!selectedId || done || wsConnected) return;
     const iv = setInterval(fetchRequest, 2500);
     return () => clearInterval(iv);
-  }, [selectedId, done, fetchRequest]);
+  }, [selectedId, done, wsConnected, fetchRequest]);
 
-  // Background polling to catch newly submitted PA requests when idle
+  // Fallback background check for new claims only when WebSocket is disconnected
   useEffect(() => {
-    if (!allowSelectClaim) return;
+    if (!allowSelectClaim || wsConnected) return;
     const iv = setInterval(() => {
       loadClaimsList(!userPinnedRef.current);
-    }, 4000);
+    }, 6000);
     return () => clearInterval(iv);
-  }, [allowSelectClaim, loadClaimsList]);
+  }, [allowSelectClaim, wsConnected, loadClaimsList]);
 
   // Manual refresh both claims list and current request
   const handleManualRefresh = async () => {
@@ -316,7 +338,10 @@ export default function LiveAgentPanel({
     pill?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
   }, [activeAgentId, done]);
 
-  const getRun = (agentId: string) => request?.agent_runs?.find((r: any) => r.agent_id === agentId);
+  const getRun = (agentId: string) =>
+    (request?.agent_runs || [])
+      .filter((r: any) => r.agent_id === agentId)
+      .sort((a: any, b: any) => b.id - a.id)[0];
 
   // Flatten & sort logs
   const allLogs = (request?.agent_runs || [])

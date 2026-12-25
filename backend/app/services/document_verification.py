@@ -122,7 +122,7 @@ def extract_structured_fields(text: str) -> dict:
 # Document-Request comparison (evidence matching)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def compare_document_to_request(extracted: dict, request_data: dict) -> dict:
+def compare_document_to_request(extracted: dict, request_data: dict, extracted_text: str = "") -> dict:
     """Compare extracted document fields against the PA request for mismatches."""
     comparison = {
         "matches": [],
@@ -136,7 +136,7 @@ def compare_document_to_request(extracted: dict, request_data: dict) -> dict:
         req_code_clean = req_diagnosis_code.strip().upper()
         doc_codes = [c.upper() for c in extracted["icd_codes"]]
         if any(req_code_clean.startswith(dc[:3]) for dc in doc_codes):
-            comparison["matches"].append(f"Diagnosis code {req_code_code} found in document")
+            comparison["matches"].append(f"Diagnosis code {req_code_clean} found in document")
         else:
             comparison["mismatches"].append(
                 f"Diagnosis code mismatch: Request has {req_code_clean}, document has {', '.join(extracted['icd_codes'])}"
@@ -154,11 +154,12 @@ def compare_document_to_request(extracted: dict, request_data: dict) -> dict:
                 f"Procedure code mismatch: Request has {req_code_clean}, document has {', '.join(extracted['cpt_codes'])}"
             )
 
-    # Check patient name
+    # Check patient name against extracted text
     patient_name = request_data.get("patient_name", "")
-    if patient_name:
+    if patient_name and extracted_text:
         name_parts = patient_name.strip().lower().split()
-        if name_parts and name_parts[-1] in str(extracted.get("patient_name_found", False)):
+        if name_parts and name_parts[-1] in extracted_text.lower():
+            extracted["patient_name_found"] = True
             comparison["matches"].append("Patient name found in document")
 
     # Check for doctor recommendation
@@ -263,7 +264,7 @@ def verify_document(
 
     # Compare with request if request_data provided
     if request_data:
-        comparison = compare_document_to_request(extracted_fields, request_data)
+        comparison = compare_document_to_request(extracted_fields, request_data, extracted_text=text)
         result["document_request_comparison"] = comparison
 
     return result

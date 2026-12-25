@@ -21,9 +21,9 @@ Base.metadata.create_all(bind=engine)
 db = SessionLocal()
 
 USERS = [
-    dict(email="admin@insurcare.ai",   full_name="TPA Admin — Apollo",      role="admin",   hospital="Apollo Hospitals, Chennai",  company_name=None,    specialization=None),
-    dict(email="doctor@insurcare.ai",  full_name="Dr. Ramesh Kumar",        role="doctor",  hospital="Apollo Hospitals, Chennai",  company_name=None,    specialization="Orthopaedics"),
-    dict(email="insurer@insurcare.ai", full_name="Star Health Reviewer",    role="insurer", hospital=None,                         company_name="Star Health", specialization=None),
+    dict(email="admin@insurcare.ai",   full_name="TPA Admin — Apollo",      role="hospital", can_submit=True,  is_verified=True, hospital="Apollo Hospitals, Chennai",  company_name=None,          specialization=None),
+    dict(email="doctor@insurcare.ai",  full_name="Dr. Ramesh Kumar",        role="hospital", can_submit=False, is_verified=True, hospital="Apollo Hospitals, Chennai",  company_name=None,          specialization="Orthopaedics"),
+    dict(email="insurer@insurcare.ai", full_name="Star Health Reviewer",    role="insurer",  can_submit=False, is_verified=True, hospital=None,                         company_name="Star Health", specialization=None),
 ]
 
 admin_user = None
@@ -34,8 +34,12 @@ for u in USERS:
         db.add(user); db.commit(); db.refresh(user)
         print(f"[Created] {u['email']} / demo1234  [{u['role']}]")
     else:
-        print(f"[Exists]  {u['email']} [{u['role']}]")
-    if u["role"] == "admin":
+        existing.role = u["role"]
+        existing.can_submit = u["can_submit"]
+        existing.is_verified = u["is_verified"]
+        db.commit()
+        print(f"[Exists]  {u['email']} [{u['role']}] (synced permissions)")
+    if u["email"] == "admin@insurcare.ai":
         admin_user = db.query(User).filter(User.email == u["email"]).first()
 
 # PA Request 1 — should APPROVE (clear medical necessity, covered)

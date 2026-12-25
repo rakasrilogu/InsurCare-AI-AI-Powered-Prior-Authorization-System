@@ -5,7 +5,7 @@ from threading import Lock
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from ..database import get_db, SessionLocal
 from ..models.user import User
 from ..models.pa_request import PARequest
@@ -13,6 +13,7 @@ from ..schemas.pa_request import PARequestCreate, PARequestOut
 from ..security import get_current_user
 from ..agents.orchestrator import run_pipeline
 from ..services.audit import log_action
+from ..services.events import publish_event
 
 router = APIRouter(prefix="/api/requests", tags=["requests"])
 
@@ -115,20 +116,26 @@ def _process_in_bg(request_id: int):
         db.close()
 
 
-def _scope_response(req, user) -> PARequestOut:
+def _scope_response(req, user, summary_only: bool = False) -> PARequestOut:
     """Scope API response fields based on user role.
 
     Hospital users should NOT see:
       - policy_clauses_cited (insurer audit trail)
       - agent_run output / details (risk severity/delay/age breakdown, raw LLM output)
 
-    Insurers see the full response.
+    When summary_only=True (list endpoint), heavy JSON trace/log blobs are omitted
+    to keep list responses fast; full detail is returned by GET /api/requests/{id}.
     """
     out = PARequestOut.model_validate(req)
     if user.role == "hospital":
         out.policy_clauses_cited = []
         for run in out.agent_runs:
             run.output = None
+            run.details = None
+    if summary_only:
+        out.decision_evidence = None
+        out.decision_trace = None
+        for run in out.agent_runs:
             run.details = None
     return out
 
@@ -157,6 +164,14 @@ def create_request(
 
     # Only auto-start pipeline if no documents to upload (upload triggers pipeline via verify_documents)
     if not data.documents:
+        publish_event({
+            "type": "agent_update",
+            "request_id": req.id,
+            "agent_id": "orchestrator",
+            "status": "queued",
+            "insurer": req.insurance_provider,
+            "user_id": req.user_id,
+        })
         bg.add_task(_process_in_bg, req.id)
     return req
 
@@ -190,7 +205,13 @@ def list_requests(
     else:
         q = q.filter(False)
 
-    return [_scope_response(r, user) for r in q.order_by(PARequest.created_at.desc()).limit(200).all()]
+    rows = (
+        q.options(selectinload(PARequest.agent_runs))
+        .order_by(PARequest.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    return [_scope_response(r, user, summary_only=True) for r in rows]
 
 
 @router.get("/{request_id}", response_model=PARequestOut)
@@ -199,7 +220,12 @@ def get_request(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    req = db.get(PARequest, request_id)
+    req = (
+        db.query(PARequest)
+        .options(selectinload(PARequest.agent_runs))
+        .filter(PARequest.id == request_id)
+        .first()
+    )
     if not req:
         raise HTTPException(404, "Not found")
 
@@ -504,6 +530,14 @@ def resubmit_request(
                action="resubmit", resource_type="pa_request", resource_id=req.id,
                detail=f"Resubmitted PA request {req.request_code}")
 
+    publish_event({
+        "type": "agent_update",
+        "request_id": req.id,
+        "agent_id": "orchestrator",
+        "status": "resubmitted",
+        "insurer": req.insurance_provider,
+        "user_id": req.user_id,
+    })
     bg.add_task(_process_in_bg, req.id)
 
     from ..models.user import User as UserModel

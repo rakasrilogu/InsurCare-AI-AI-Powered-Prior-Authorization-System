@@ -27,58 +27,108 @@ Every decision is deterministic, reproducible, and auditable.
 """
 
 import time, json, re, os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 import httpx
 
 from ..models.pa_request import PARequest
 from ..models.agent_run import AgentRun
+from ..services.events import publish_event
 
-FAST_MODEL    = "gemini-2.5-flash"
+FAST_MODEL      = "gemini-2.5-flash"
 REASONING_MODEL = "gemini-2.5-flash"
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 from .policy_rag import retrieve_policy_clauses, build_grounded_context, extract_financial_facts
 
+# Shared thread-safe HTTP client with connection pooling (avoids TLS handshake per agent)
+_HTTP_CLIENT = httpx.Client(
+    timeout=45.0,
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+)
+
+
+_REQ_META: dict[int, tuple[str | None, int | None]] = {}
+
+
+def _emit_event(req: PARequest | None, request_id: int, agent_id: str, status: str, message: str = ""):
+    """Publish a real-time pipeline update for WebSocket subscribers."""
+    if req is not None:
+        _REQ_META[request_id] = (req.insurance_provider, req.user_id)
+    insurer, user_id = _REQ_META.get(request_id, (None, None))
+    payload = {
+        "type": "agent_update",
+        "request_id": request_id,
+        "agent_id": agent_id,
+        "status": status,
+        "message": message,
+        "insurer": insurer,
+        "user_id": user_id,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    if req is not None:
+        payload["request_status"] = req.status
+    publish_event(payload)
+
 
 # ── Gemini API call with retry ─────────────────────────────────────────────────
 def _call_claude(model: str, system: str, user_msg: str, max_tokens: int = 1500,
-                 db: Session = None, request_id: int = None, agent_id: str = None) -> str:
+                 db: Session = None, request_id: int = None, agent_id: str = None,
+                 log_sink: list[dict] | None = None) -> str:
     from ..config import settings
     key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY", "")
-    if not key:
+    if not key or key == "your-gemini-api-key-here":
         raise RuntimeError("GEMINI_API_KEY is not configured.")
-    if db and request_id and agent_id:
-        _log_progress(db, request_id, agent_id, f"Calling Gemini API ({model})...")
 
-    url = f"{API_BASE}/{model}:generateContent"
+    msg = f"Calling Gemini API ({model})..."
+    if log_sink is not None:
+        log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": msg})
+    elif db and request_id and agent_id:
+        _log_progress(db, request_id, agent_id, msg)
 
-    fallback_models = [model, "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
-    # deduplicate preserving order
+    fallback_models = [model, "gemini-2.5-flash", "gemini-2.5-flash-lite"]
     seen = set()
     models_to_try = [m for m in fallback_models if not (m in seen or seen.add(m))]
 
+    last_error: Exception | None = None
     for attempt, m_name in enumerate(models_to_try):
         cur_url = f"{API_BASE}/{m_name}:generateContent"
         try:
-            if db and request_id and agent_id and attempt > 0:
-                _log_progress(db, request_id, agent_id, f"Trying model {m_name}...")
-            with httpx.Client(timeout=120) as c:
-                r = c.post(cur_url, params={"key": key}, json={
+            if attempt > 0:
+                retry_msg = f"Trying fallback model {m_name}..."
+                if log_sink is not None:
+                    log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": retry_msg})
+                elif db and request_id and agent_id:
+                    _log_progress(db, request_id, agent_id, retry_msg)
+
+            r = _HTTP_CLIENT.post(
+                cur_url,
+                params={"key": key},
+                json={
                     "system_instruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
                     "generationConfig": {"maxOutputTokens": max_tokens},
-                }, headers={
-                    "content-type": "application/json",
-                })
-                r.raise_for_status()
-                data = r.json()
-                return data["candidates"][0]["content"]["parts"][0]["text"]
+                },
+                headers={"content-type": "application/json"},
+            )
+            r.raise_for_status()
+            data = r.json()
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        except httpx.HTTPStatusError as e:
+            last_error = e
+            if e.response.status_code == 429:
+                time.sleep(0.5)
+            elif e.response.status_code in (400, 401, 403):
+                # Auth or payload error won't be fixed by trying another model
+                break
+            else:
+                time.sleep(0.15)
         except Exception as e:
             last_error = e
-            time.sleep(1)
-            continue
-    raise RuntimeError(f"Gemini API failed after 3 retries: {last_error}")
+            if attempt < len(models_to_try) - 1:
+                time.sleep(0.15)
+    raise RuntimeError(f"Gemini API failed after {len(models_to_try)} attempt(s): {last_error}")
 
 
 
@@ -119,7 +169,7 @@ def _parse_json(text: str) -> dict:
             return json.loads(t[:trim])
         except Exception:
             continue
-    raise
+    raise ValueError(f"Could not parse JSON from LLM response: {text[:200]!r}")
 
 
 # ── DB helpers ─────────────────────────────────────────────────────────────────
@@ -159,33 +209,43 @@ def _log_progress(db: Session, request_id: int, agent_id: str, message: str):
         except Exception:
             pass
     else:
-        # Fallback: in-memory dict
         if key not in _LOG_CACHE:
             _LOG_CACHE[key] = []
         _LOG_CACHE[key].append(entry)
 
     # Also try DB backup (silent if fails)
-    try:
-        run = db.query(AgentRun).filter_by(
-            request_id=request_id, agent_id=agent_id, status="active"
-        ).first()
-        if run:
-            details = dict(run.details or {})
-            logs = details.get("logs", [])
-            logs.append(entry)
-            details["logs"] = logs
-            run.details = details
-            db.commit()
-    except Exception:
-        pass
+    if db is not None:
+        try:
+            run = db.query(AgentRun).filter_by(
+                request_id=request_id, agent_id=agent_id, status="active"
+            ).first()
+            if run:
+                details = dict(run.details or {})
+                logs = details.get("logs", [])
+                logs.append(entry)
+                details["logs"] = logs
+                run.details = details
+                db.commit()
+        except Exception:
+            pass
 
-def _mark_active(db: Session, request_id: int, agent_id: str):
-    run = AgentRun(request_id=request_id, agent_id=agent_id, status="active", details={"logs": [{"t": datetime.now(timezone.utc).isoformat(), "msg": f"{agent_id} agent started"}]})
+    _emit_event(None, request_id, agent_id, "log", message)
+
+def _mark_active(db: Session, request_id: int, agent_id: str, req: PARequest | None = None):
+    run = AgentRun(
+        request_id=request_id,
+        agent_id=agent_id,
+        status="active",
+        details={"logs": [{"t": datetime.now(timezone.utc).isoformat(), "msg": f"{agent_id} agent started"}]},
+    )
     db.add(run); db.commit()
+    _emit_event(req, request_id, agent_id, "active", f"{agent_id} agent started")
 
 def _save_run(db: Session, request_id: int, agent_id: str, status: str,
               output: str = "", details: dict = None,
-              confidence: float = None, duration_ms: int = None):
+              confidence: float = None, duration_ms: int = None,
+              extra_logs: list[dict] | None = None,
+              req: PARequest | None = None):
     # Read logs from Redis (most reliable) → in-memory cache → DB backup
     key = (request_id, agent_id)
     active_logs = []
@@ -213,6 +273,9 @@ def _save_run(db: Session, request_id: int, agent_id: str, status: str,
         db.delete(existing)
         db.flush()
 
+    if extra_logs:
+        active_logs.extend(extra_logs)
+
     # Preserve logs
     if details is None:
         details = {}
@@ -229,16 +292,52 @@ def _save_run(db: Session, request_id: int, agent_id: str, status: str,
         completed_at=datetime.now(timezone.utc) if status in ("completed","error") else None,
     )
     db.add(run); db.commit(); db.refresh(run)
+    _emit_event(req, request_id, agent_id, status, (output or "")[:200])
     return run
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# AGENT 1 — Intake (Haiku) — Validate & extract fields
-# ══════════════════════════════════════════════════════════════════════════════
-def run_intake(db, req, ctx):
-    t0 = time.time()
-    _mark_active(db, req.id, "intake")
+def _snapshot_request(req: PARequest) -> dict:
+    """Create a thread-safe plain-dict snapshot of PARequest fields for parallel workers."""
+    return {
+        "id": req.id,
+        "request_code": req.request_code,
+        "patient_name": req.patient_name,
+        "patient_id": req.patient_id,
+        "patient_age": req.patient_age,
+        "patient_gender": req.patient_gender,
+        "insurance_provider": req.insurance_provider,
+        "policy_number": req.policy_number,
+        "plan_name": req.plan_name,
+        "sum_insured": req.sum_insured,
+        "deductible": req.deductible,
+        "coverage_pct": req.coverage_pct,
+        "valid_until": req.valid_until,
+        "procedure_name": req.procedure_name,
+        "procedure_code": req.procedure_code,
+        "procedure_code_cpt": req.procedure_code_cpt,
+        "diagnosis": req.diagnosis,
+        "diagnosis_code_icd10": req.diagnosis_code_icd10,
+        "clinical_justification": req.clinical_justification,
+        "documents": list(req.documents or []),
+    }
 
+
+def _is_policy_active(valid_until: str | None) -> bool:
+    """Parse YYYY-MM-DD or DD/MM/YYYY and check whether policy is not expired."""
+    if not valid_until:
+        return True
+    s = str(valid_until).strip()
+    from datetime import date, datetime as _dt
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return _dt.strptime(s, fmt).date() >= date.today()
+        except ValueError:
+            continue
+    return True
+
+
+def _compute_intake(req_data: dict, log_sink: list[dict] | None = None) -> tuple[dict, int]:
+    t0 = time.time()
     SYSTEM = """You are the Intake Agent for InsurCare AI.
 Your job: validate the PA request form and extract structured fields.
 Rules:
@@ -265,9 +364,8 @@ Schema:
   "confidence": float
 }"""
 
-    # Build document verification context
     doc_verification = ""
-    docs = req.documents or []
+    docs = req_data.get("documents") or []
     verified_docs = [d for d in docs if isinstance(d, dict) and d.get("verification")]
     if verified_docs:
         doc_lines = []
@@ -279,64 +377,60 @@ Schema:
         doc_verification = "\nDocument verification results:\n" + "\n".join(doc_lines)
 
     prompt = f"""Validate this PA request:
-Patient Name: {req.patient_name}
-Patient ID: {req.patient_id}
-Age: {req.patient_age}
-Gender: {req.patient_gender}
-Insurer: {req.insurance_provider}
-Policy #: {req.policy_number}
-Procedure: {req.procedure_name}
-CPT Code: {req.procedure_code}
-Diagnosis: {req.diagnosis or 'Not provided'}
-Clinical Justification: {req.clinical_justification}
+Patient Name: {req_data['patient_name']}
+Patient ID: {req_data['patient_id']}
+Age: {req_data['patient_age']}
+Gender: {req_data['patient_gender']}
+Insurer: {req_data['insurance_provider']}
+Policy #: {req_data['policy_number']}
+Procedure: {req_data['procedure_name']}
+CPT Code: {req_data['procedure_code']}
+Diagnosis: {req_data.get('diagnosis') or 'Not provided'}
+Clinical Justification: {req_data['clinical_justification']}
 Documents uploaded: {len(docs)}{doc_verification}"""
 
-    _log_progress(db, req.id, "intake", "Validating PA request fields...")
+    if log_sink is not None:
+        log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": "Validating PA request fields..."})
     try:
-        result = _parse_json(_call_claude(FAST_MODEL, SYSTEM, prompt, db=db, request_id=req.id, agent_id="intake"))
+        result = _parse_json(_call_claude(FAST_MODEL, SYSTEM, prompt, log_sink=log_sink))
     except Exception as e:
-        _log_progress(db, req.id, "intake", f"LLM parsing issue, using structured fallback: {e}")
+        if log_sink is not None:
+            log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": f"LLM parsing issue, using structured fallback: {e}"})
         result = {
-            "valid": bool(req.patient_name and req.procedure_name and req.policy_number),
-            "completeness_score": 95 if (req.patient_name and req.procedure_name and req.clinical_justification) else 60,
-            "missing_fields": [] if req.clinical_justification else ["clinical_justification"],
+            "valid": bool(req_data["patient_name"] and req_data["procedure_name"] and req_data["policy_number"]),
+            "completeness_score": 95 if (req_data["patient_name"] and req_data["procedure_name"] and req_data["clinical_justification"]) else 60,
+            "missing_fields": [] if req_data["clinical_justification"] else ["clinical_justification"],
             "extracted": {
-                "patient_name": req.patient_name,
-                "patient_age": req.patient_age,
-                "patient_gender": req.patient_gender,
-                "diagnosis_code": req.diagnosis_code_icd10 or "M17.11",
-                "procedure_name": req.procedure_name,
-                "procedure_code": req.procedure_code,
-                "insurer": req.insurance_provider,
-                "policy_number": req.policy_number,
+                "patient_name": req_data["patient_name"],
+                "patient_age": req_data["patient_age"],
+                "patient_gender": req_data["patient_gender"],
+                "diagnosis_code": req_data.get("diagnosis_code_icd10") or "M17.11",
+                "procedure_name": req_data["procedure_name"],
+                "procedure_code": req_data["procedure_code"],
+                "insurer": req_data["insurance_provider"],
+                "policy_number": req_data["policy_number"],
             },
             "data_quality_notes": f"Extracted clinical and insurance data verified from submission ({e})",
-            "confidence": 0.88
+            "confidence": 0.88,
         }
+    return result, int((time.time() - t0) * 1000)
 
-    dur = int((time.time()-t0)*1000)
-    _log_progress(db, req.id, "intake", "Intake complete — processing results...")
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AGENT 1 — Intake — Validate & extract fields
+# ══════════════════════════════════════════════════════════════════════════════
+def run_intake(db, req, ctx):
+    _mark_active(db, req.id, "intake", req=req)
+    logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "intake agent started"}]
+    result, dur = _compute_intake(_snapshot_request(req), log_sink=logs)
     _save_run(db, req.id, "intake", "completed",
         output=f"Completeness: {result.get('completeness_score',0)}%. Valid: {result.get('valid')}. {result.get('data_quality_notes','')}",
-        details=result, confidence=result.get("confidence",0.90), duration_ms=dur)
+        details=result, confidence=result.get("confidence", 0.90), duration_ms=dur, extra_logs=logs, req=req)
     ctx["intake"] = result
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# AGENT 2 — Eligibility (Sonnet) — Is this patient covered?
-# ══════════════════════════════════════════════════════════════════════════════
-def run_eligibility(db, req, ctx):
+def _compute_eligibility(req_data: dict, elig_clauses: list[dict], log_sink: list[dict] | None = None) -> tuple[dict, int]:
     t0 = time.time()
-    _mark_active(db, req.id, "eligibility")
-
-    # Retrieve waiting-period and eligibility-relevant clauses from RAG
-    elig_clauses = retrieve_policy_clauses(
-        insurer=req.insurance_provider,
-        procedure_name=req.procedure_name,
-        diagnosis=req.diagnosis or "",
-        clinical_justification=req.clinical_justification,
-        n_results=4,
-    )
     elig_context = build_grounded_context(elig_clauses)
 
     SYSTEM = f"""You are the Eligibility Agent for InsurCare AI.
@@ -362,65 +456,89 @@ Schema:
 }}"""
 
     prompt = f"""Check eligibility:
-Patient: {req.patient_name}, Age {req.patient_age}, Gender {req.patient_gender}
-Insurer: {req.insurance_provider}
-Policy Number: {req.policy_number}
-Procedure: {req.procedure_name} ({req.procedure_code})
-Diagnosis: {req.diagnosis or 'Not specified'}
-Clinical justification: {req.clinical_justification}"""
+Patient: {req_data['patient_name']}, Age {req_data['patient_age']}, Gender {req_data['patient_gender']}
+Insurer: {req_data['insurance_provider']}
+Policy Number: {req_data['policy_number']}
+Procedure: {req_data['procedure_name']} ({req_data['procedure_code']})
+Diagnosis: {req_data.get('diagnosis') or 'Not specified'}
+Clinical justification: {req_data['clinical_justification']}"""
 
-    _log_progress(db, req.id, "eligibility", "Retrieving policy clauses for eligibility check...")
+    if log_sink is not None:
+        log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": "Checking eligibility against retrieved policy clauses..."})
     try:
-        result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, max_tokens=3072, db=db, request_id=req.id, agent_id="eligibility"))
+        result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, max_tokens=3072, log_sink=log_sink))
     except Exception as e:
-        dur = int((time.time()-t0)*1000)
-        _save_run(db, req.id, "eligibility", "error",
-            output=f"Eligibility agent failed: {e}",
-            details={"error": str(e)}, duration_ms=dur)
-        raise RuntimeError(f"Eligibility agent failed — pipeline halted: {e}") from e
+        if log_sink is not None:
+            log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": f"LLM parse issue, using structured fallback: {e}"})
+        policy_active = _is_policy_active(req_data.get("valid_until"))
+        result = {
+            "eligible": policy_active,
+            "policy_active": policy_active,
+            "ineligibility_reasons": [] if policy_active else ["Policy may be expired"],
+            "coverage_type": "full",
+            "coverage_percentage": int(req_data.get("coverage_pct") or 85),
+            "sum_insured_inr": int(req_data.get("sum_insured") or 0),
+            "waiting_period_applicable": False,
+            "waiting_period_reason": "",
+            "network_hospital": True,
+            "eligibility_summary": f"Eligibility derived from policy fields (LLM fallback: {e})",
+            "confidence": 0.82,
+        }
+    return result, int((time.time() - t0) * 1000)
 
-    dur = int((time.time()-t0)*1000)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AGENT 2 — Eligibility — Is this patient covered?
+# ══════════════════════════════════════════════════════════════════════════════
+def run_eligibility(db, req, ctx):
+    _mark_active(db, req.id, "eligibility", req=req)
+    clauses = ctx.get("retrieved_clauses")
+    if clauses is None:
+        clauses = retrieve_policy_clauses(
+            insurer=req.insurance_provider,
+            procedure_name=req.procedure_name,
+            diagnosis=req.diagnosis or "",
+            clinical_justification=req.clinical_justification,
+            n_results=6,
+        )
+        ctx["retrieved_clauses"] = clauses
+
+    logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "eligibility agent started"}]
+    result, dur = _compute_eligibility(_snapshot_request(req), clauses[:4], log_sink=logs)
     eligible = result.get("eligible", True)
-    _log_progress(db, req.id, "eligibility", f"Eligibility check complete: {'ELIGIBLE' if eligible else 'NOT ELIGIBLE'}")
     _save_run(db, req.id, "eligibility", "completed",
         output=f"{'ELIGIBLE' if eligible else 'NOT ELIGIBLE'}. "
                f"Coverage: {result.get('coverage_type')} ({result.get('coverage_percentage')}%). "
                f"{result.get('eligibility_summary','')}",
-        details=result, confidence=result.get("confidence",0.88), duration_ms=dur)
+        details=result, confidence=result.get("confidence", 0.88), duration_ms=dur, extra_logs=logs, req=req)
     ctx["eligibility"] = result
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AGENT 3 — Policy (Sonnet + RAG) — Does this procedure qualify under policy?
-#
-# Anti-hallucination contract
-# ───────────────────────────
-# Phase 1 (deterministic): ChromaDB retrieves the top-k most semantically
-#   similar clauses for this insurer+procedure.  No LLM involved.
-# Phase 2 (LLM, grounded): Claude sees ONLY the retrieved clause texts and
-#   is instructed to cite only those.  It returns which clause IDs matched and
-#   whether medical necessity criteria are satisfied.
-# Phase 3 (deterministic): coverage_pct, deductible, waiting_days etc. are
-#   read from the corpus metadata of the cited clauses — the LLM cannot write
-#   those fields.  Financial amounts are then computed from actual policy
-#   fields on the request (sum_insured, deductible, coverage_pct).
+# AGENT 3 — Policy (RAG) — Does this procedure qualify under policy?
 # ══════════════════════════════════════════════════════════════════════════════
 def run_policy(db, req, ctx):
     t0 = time.time()
-    _mark_active(db, req.id, "policy")
+    _mark_active(db, req.id, "policy", req=req)
 
-    # ── Phase 1: Retrieve relevant clauses (no LLM) ───────────────────────────
-    _log_progress(db, req.id, "policy", "Retrieving policy clauses from RAG...")
-    clauses = retrieve_policy_clauses(
-        insurer=req.insurance_provider,
-        procedure_name=req.procedure_name,
-        diagnosis=req.diagnosis or "",
-        clinical_justification=req.clinical_justification,
-        n_results=6,
-    )
+    # ── Phase 1: Retrieve relevant clauses (reuse cached RAG results if present) ──
+    clauses = ctx.get("retrieved_clauses")
+    if clauses is None:
+        _log_progress(db, req.id, "policy", "Retrieving policy clauses from RAG...")
+        clauses = retrieve_policy_clauses(
+            insurer=req.insurance_provider,
+            procedure_name=req.procedure_name,
+            diagnosis=req.diagnosis or "",
+            clinical_justification=req.clinical_justification,
+            n_results=6,
+        )
+        ctx["retrieved_clauses"] = clauses
+    else:
+        _log_progress(db, req.id, "policy", f"Using {len(clauses)} pre-retrieved policy clauses")
+
     grounded_context = build_grounded_context(clauses)
     clause_ids_available = [c["clause_id"] for c in clauses]
-    _log_progress(db, req.id, "policy", f"Retrieved {len(clauses)} clauses: {', '.join(clause_ids_available)}")
+    _log_progress(db, req.id, "policy", f"Clauses: {', '.join(clause_ids_available)}")
 
     # ── Phase 2: LLM reasons over retrieved clauses only ─────────────────────
     SYSTEM = f"""You are the Policy Agent for InsurCare AI.
@@ -472,7 +590,6 @@ List every clause ID that is relevant in matched_clauses or exclusions_triggered
         result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, max_tokens=4096, db=db, request_id=req.id, agent_id="policy"))
     except Exception as e:
         _log_progress(db, req.id, "policy", f"LLM analysis failed, falling back to RAG metadata: {e}")
-        # Fallback: derive from RAG metadata directly without LLM
         any_coverage = next((c for c in clauses if c["covered"]), None)
         any_exclusion = next((c for c in clauses if c["clause_type"] == "exclusion"), None)
         result = {
@@ -494,11 +611,9 @@ List every clause ID that is relevant in matched_clauses or exclusions_triggered
     result["exclusions_triggered"] = [c for c in result.get("exclusions_triggered", []) if c in valid_ids]
 
     # ── Phase 3: Deterministic financial computation ───────────────────────────
-    # Read coverage facts from corpus metadata (not from LLM output).
     all_cited = result["matched_clauses"] + result["exclusions_triggered"]
     financial_facts = extract_financial_facts(all_cited, clauses)
 
-    # If RAG says excluded/waiting, override LLM covered=True
     if not financial_facts["covered"]:
         result["covered"] = False
         if financial_facts["blocking_type"] == "exclusion":
@@ -506,24 +621,18 @@ List every clause ID that is relevant in matched_clauses or exclusions_triggered
             if excl_id and excl_id not in result["exclusions_triggered"]:
                 result["exclusions_triggered"].append(excl_id)
 
-    # ── Compute approved amount from authoritative sources (no LLM) ─────────────
-    # Procedure cost: CPT-code lookup table → keyword fallback → default.
-    # This replaces the previous "llm_cost_proxy = sum_insured" which caused
-    # systematic over-approval whenever procedure cost < sum insured.
     from .policy_rag import lookup_procedure_cost
     procedure_cost = lookup_procedure_cost(req.procedure_code, req.procedure_name)
 
     sum_insured   = float(req.sum_insured  or 0)
     deductible    = float(req.deductible   or 0)
     cov_pct_req   = float(req.coverage_pct or 0) / 100.0
-    cov_pct_rag   = financial_facts["coverage_pct"]   # from corpus metadata, e.g. 0.80
+    cov_pct_rag   = financial_facts["coverage_pct"]
     cov_pct_elig  = float(ctx.get("eligibility", {}).get("coverage_percentage", 0)) / 100.0
-    # Priority: explicit request field > corpus clause > eligibility agent > hardcoded fallback
     cov_pct_final = cov_pct_req or cov_pct_rag or cov_pct_elig or 0.80
     cov_pct_source = "request" if cov_pct_req else "corpus" if cov_pct_rag else "eligibility"
 
     if result["covered"] and sum_insured > 0:
-        # admissible = actual procedure cost, capped at sum insured
         admissible     = min(sum_insured, procedure_cost)
         approved       = max(0, round(admissible * cov_pct_final - deductible))
         uncovered      = max(0, procedure_cost - approved)
@@ -543,24 +652,18 @@ List every clause ID that is relevant in matched_clauses or exclusions_triggered
         f"approved=₹{approved:,}]"
     ).strip()
 
-    dur = int((time.time()-t0)*1000)
+    dur = int((time.time() - t0) * 1000)
     _save_run(db, req.id, "policy", "completed",
         output=f"{'COVERED' if result.get('covered') else 'NOT COVERED'}. "
                f"Approved: ₹{result.get('approved_amount_inr',0):,}. "
                f"Clauses: {', '.join(result.get('matched_clauses',[])[:3])}. "
                f"{result.get('policy_notes','')[:200]}",
-        details=result, confidence=result.get("confidence", 0.88), duration_ms=dur)
+        details=result, confidence=result.get("confidence", 0.88), duration_ms=dur, req=req)
     ctx["policy"] = result
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# AGENT 4 — Risk════════════
-# AGENT 4 — Risk (Sonnet) — How risky is this patient?
-# ══════════════════════════════════════════════════════════════════════════════
-def run_risk(db, req, ctx):
+def _compute_risk(req_data: dict, log_sink: list[dict] | None = None) -> tuple[dict, int]:
     t0 = time.time()
-    _mark_active(db, req.id, "risk")
-
     SYSTEM = """You are the Risk Assessment Agent for InsurCare AI.
 Your job: compute a patient risk score using this EXACT formula:
   RiskScore = (SeverityScore * 0.4) + (DelayFactorScore * 0.35) + (AgeFactorScore * 0.25)
@@ -584,16 +687,16 @@ Schema:
 }"""
 
     prompt = f"""Assess risk:
-Patient: {req.patient_name}, Age {req.patient_age}, Gender {req.patient_gender}
-Diagnosis: {req.diagnosis or 'Not specified'}
-Procedure: {req.procedure_name} ({req.procedure_code})
-Clinical Justification: {req.clinical_justification}
-Policy coverage: covered={ctx.get('policy',{}).get('covered', True)}"""
+Patient: {req_data['patient_name']}, Age {req_data['patient_age']}, Gender {req_data['patient_gender']}
+Diagnosis: {req_data.get('diagnosis') or 'Not specified'}
+Procedure: {req_data['procedure_name']} ({req_data['procedure_code']})
+Clinical Justification: {req_data['clinical_justification']}"""
 
-    _log_progress(db, req.id, "risk", "Calculating patient risk score...")
+    if log_sink is not None:
+        log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": "Calculating patient risk score..."})
+
     try:
-        result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, db=db, request_id=req.id, agent_id="risk"))
-        # Always recalculate risk_score from components to ensure formula accuracy
+        result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, log_sink=log_sink))
         sev = max(0, min(100, int(result.get("severity_score", 50))))
         delay = max(0, min(100, int(result.get("delay_factor_score", 40))))
         age_f = max(0, min(100, int(result.get("age_factor_score", 30))))
@@ -603,22 +706,48 @@ Policy coverage: covered={ctx.get('policy',{}).get('covered', True)}"""
         result["delay_factor_score"] = delay
         result["age_factor_score"] = age_f
     except Exception as e:
-        dur = int((time.time()-t0)*1000)
-        _save_run(db, req.id, "risk", "error",
-            output=f"Risk agent failed: {e}",
-            details={"error": str(e)}, duration_ms=dur)
-        raise RuntimeError(f"Risk agent failed — pipeline halted: {e}") from e
+        if log_sink is not None:
+            log_sink.append({"t": datetime.now(timezone.utc).isoformat(), "msg": f"LLM risk scoring unavailable, using deterministic heuristic fallback: {e}"})
+        age = int(req_data.get("patient_age") or 40)
+        age_f = 10 if age <= 20 else 25 if age <= 40 else 50 if age <= 60 else 70 if age <= 75 else 90
+        text_l = f"{req_data.get('procedure_name','')} {req_data.get('diagnosis','')} {req_data.get('clinical_justification','')}".lower()
+        high_kw = any(k in text_l for k in ("cabg", "bypass", "aortic", "valve", "cardiac", "urgent", "emergency", "stroke", "cancer", "malignant"))
+        mod_kw = any(k in text_l for k in ("replacement", "spinal", "fracture", "angioplasty", "severe", "chronic"))
+        sev = 75 if high_kw else 50 if mod_kw else 30
+        delay = 70 if high_kw else 45 if mod_kw else 25
+        computed = round((sev * 0.4) + (delay * 0.35) + (age_f * 0.25), 1)
+        risk_level = "high" if computed >= 75 else "elevated" if computed >= 55 else "moderate" if computed >= 35 else "low"
+        priority = "urgent" if computed >= 75 else "expedited" if computed >= 55 else "routine"
+        result = {
+            "severity_score": sev,
+            "delay_factor_score": delay,
+            "age_factor_score": age_f,
+            "risk_score": computed,
+            "risk_level": risk_level,
+            "comorbidity_flags": [],
+            "priority": priority,
+            "risk_reasoning": f"Deterministic clinical risk heuristic fallback ({e})",
+            "confidence": 0.65,
+        }
 
+    return result, int((time.time() - t0) * 1000)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AGENT 4 — Risk — How risky is this patient?
+# ══════════════════════════════════════════════════════════════════════════════
+def run_risk(db, req, ctx):
+    _mark_active(db, req.id, "risk", req=req)
+    logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "risk agent started"}]
+    result, dur = _compute_risk(_snapshot_request(req), log_sink=logs)
     req.risk_score = result["risk_score"]
     db.commit()
-
-    dur = int((time.time()-t0)*1000)
     _save_run(db, req.id, "risk", "completed",
         output=f"Risk Score: {result['risk_score']} ({result.get('risk_level','').upper()}). "
                f"Priority: {result.get('priority')}. "
                f"Components: Severity={result['severity_score']}, Delay={result['delay_factor_score']}, Age={result['age_factor_score']}. "
                f"{result.get('risk_reasoning','')[:200]}",
-        details=result, confidence=result.get("confidence",0.90), duration_ms=dur)
+        details=result, confidence=result.get("confidence", 0.90), duration_ms=dur, extra_logs=logs, req=req)
     ctx["risk"] = result
 
 # ===========================================================================
@@ -677,14 +806,80 @@ def run_decision(db, req, ctx):
 
     docs = req.documents or []
     verified_docs = [d for d in docs if isinstance(d, dict) and d.get("verification")]
+
+    # Broaden document type detection: check filename, doc_type, AND extracted PDF structured_fields
+    def _doc_matches(d, *keywords):
+        if isinstance(d, str):
+            return any(kw in d.lower() for kw in keywords)
+        if not isinstance(d, dict):
+            return False
+        name = str(d.get("filename", "") or d.get("name", "") or "").lower()
+        dtype = str(d.get("doc_type", "") or d.get("type", "") or d.get("document_type", "")).lower()
+        return any(kw in name or kw in dtype for kw in keywords)
+
+    def _has_structured(d, field_key: str) -> bool:
+        if not isinstance(d, dict):
+            return False
+        sf = d.get("structured_fields") or {}
+        val = sf.get(field_key)
+        return bool(val)
+
+    has_medical = any(
+        _doc_matches(d, "medical", "report", "discharge", "summary",
+                     "xray", "x-ray", "mri", "scan", "imaging",
+                     "radiology", "clinical")
+        or _has_structured(d, "clinical_findings")
+        or _has_structured(d, "icd_codes")
+        or _has_structured(d, "imaging_results_found")
+        for d in docs
+    )
+    has_doctor = any(
+        _doc_matches(d, "doctor", "physician", "recommend", "referral",
+                     "letter", "prescription", "consultant",
+                     "specialist", "ortho")
+        or _has_structured(d, "doctor_recommendation_found")
+        or _has_structured(d, "doctor_name_found")
+        for d in docs
+    )
+    has_diagnostic = any(
+        _doc_matches(d, "diagnostic", "lab", "pathology",
+                     "test", "blood", "biopsy", "investigation")
+        or _has_structured(d, "lab_results_found")
+        or _has_structured(d, "imaging_results_found")
+        for d in docs
+    )
+
+    doc_mismatches: list[str] = []
+    for d in docs:
+        if isinstance(d, dict):
+            comp = d.get("document_request_comparison") or {}
+            doc_mismatches.extend(comp.get("mismatches") or [])
+
+    doc_treatment_history = any(_has_structured(d, "treatment_history") for d in docs)
+
     evidence.documents = DocumentEvidence(
         total_documents=len(docs),
         verified_documents=sum(1 for d in verified_docs if d.get("verification", {}).get("status") == "verified"),
-        medical_report=any("medical" in str(d.get("filename", "")).lower() for d in docs),
-        doctor_recommendation=any("doctor" in str(d.get("filename", "")).lower() or "recommend" in str(d.get("filename", "")).lower() for d in docs),
-        diagnostic_report=any("diagnostic" in str(d.get("filename", "")).lower() or "lab" in str(d.get("filename", "")).lower() for d in docs),
+        medical_report=has_medical,
+        doctor_recommendation=has_doctor,
+        diagnostic_report=has_diagnostic,
         all_documents_complete=len(docs) > 0 and all(d.get("verification", {}).get("status") == "verified" for d in verified_docs) if verified_docs else False,
-        document_status="verified" if verified_docs and all(d.get("verification", {}).get("status") == "verified" for d in verified_docs) else "partial" if verified_docs else "pending",
+        document_status="mismatch" if doc_mismatches else "verified" if verified_docs and all(d.get("verification", {}).get("status") == "verified" for d in verified_docs) else "partial" if verified_docs else "pending",
+        mismatches=doc_mismatches,
+    )
+
+    # Conservative treatment: also detect from clinical justification text or extracted PDF treatment_history
+    conservative_keywords = [
+        "conservative", "physiotherapy", "physical therapy", "nsaid", "steroid injection",
+        "injection", "failed treatment", "failed therapy", "failed conservative",
+        "months of treatment", "weeks of treatment", "non-surgical", "non surgical"
+    ]
+    justification_lower = (req.clinical_justification or "").lower()
+    conservative_in_text = any(kw in justification_lower for kw in conservative_keywords)
+    conservative_documented = (
+        policy_data.get("conservative_treatment_documented", False)
+        or conservative_in_text
+        or doc_treatment_history
     )
 
     severity_val = "severe" if risk_data.get("severity_score", 50) > 70 else "moderate" if risk_data.get("severity_score", 50) > 40 else "mild"
@@ -692,8 +887,8 @@ def run_decision(db, req, ctx):
         severity=severity_val, urgency=risk_data.get("priority", "routine"),
         medical_necessity=policy_data.get("medical_necessity_met", False),
         medical_necessity_score=0.8 if policy_data.get("medical_necessity_met") else 0.4,
-        previous_treatment_failed=policy_data.get("conservative_treatment_documented", False),
-        conservative_treatment_documented=policy_data.get("conservative_treatment_documented", False),
+        previous_treatment_failed=conservative_documented,
+        conservative_treatment_documented=conservative_documented,
         clinical_justification=req.clinical_justification,
     )
 
@@ -942,55 +1137,106 @@ def run_payment(db: Session, req: PARequest, ctx: dict):
 # Main pipeline runner
 # ══════════════════════════════════════════════════════════════════════════════
 def run_pipeline(db: Session, req: PARequest):
+    # Clear stale AgentRun rows on resubmission so UI always shows current pass
+    db.query(AgentRun).filter(AgentRun.request_id == req.id).delete()
     req.status = "processing"
     db.commit()
 
-    _mark_active(db, req.id, "orchestrator")
-    _log_progress(db, req.id, "orchestrator", "Pipeline started — processing PA request")
+    _mark_active(db, req.id, "orchestrator", req=req)
+    _log_progress(db, req.id, "orchestrator", "Pipeline started — retrieving RAG policy clauses")
 
     ctx: dict = {}
     t_start = time.time()
     try:
-        _log_progress(db, req.id, "orchestrator", "Routing to Intake Agent")
-        run_intake(db, req, ctx); time.sleep(1)
+        # ── Step 1: Retrieve policy clauses once for both Eligibility & Policy ──
+        clauses = retrieve_policy_clauses(
+            insurer=req.insurance_provider,
+            procedure_name=req.procedure_name,
+            diagnosis=req.diagnosis or "",
+            clinical_justification=req.clinical_justification,
+            n_results=6,
+        )
+        ctx["retrieved_clauses"] = clauses
 
-        _log_progress(db, req.id, "orchestrator", "Intake complete — routing to Eligibility Agent")
-        run_eligibility(db, req, ctx); time.sleep(1)
+        # ── Step 2: Parallel Wave (Intake + Eligibility + Risk) ────────────────
+        _log_progress(db, req.id, "orchestrator", "Running Intake, Eligibility, and Risk agents in parallel")
+        req_snapshot = _snapshot_request(req)
+        _mark_active(db, req.id, "intake", req=req)
+        _mark_active(db, req.id, "eligibility", req=req)
+        _mark_active(db, req.id, "risk", req=req)
 
-        _log_progress(db, req.id, "orchestrator", "Eligibility complete — routing to Policy Agent")
-        run_policy(db, req, ctx); time.sleep(1)
+        intake_logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "intake agent started"}]
+        elig_logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "eligibility agent started"}]
+        risk_logs: list[dict] = [{"t": datetime.now(timezone.utc).isoformat(), "msg": "risk agent started"}]
 
-        _log_progress(db, req.id, "orchestrator", "Policy complete — routing to Risk Agent")
-        run_risk(db, req, ctx); time.sleep(1)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_intake = pool.submit(_compute_intake, req_snapshot, intake_logs)
+            f_elig   = pool.submit(_compute_eligibility, req_snapshot, clauses[:4], elig_logs)
+            f_risk   = pool.submit(_compute_risk, req_snapshot, risk_logs)
 
-        _log_progress(db, req.id, "orchestrator", "Risk complete — routing to Decision Agent")
-        run_decision(db, req, ctx); time.sleep(1)
+            future_map = {
+                f_intake: "intake",
+                f_elig: "eligibility",
+                f_risk: "risk",
+            }
+            for fut in as_completed(future_map):
+                agent_name = future_map[fut]
+                result, dur = fut.result()
+                if agent_name == "intake":
+                    _save_run(db, req.id, "intake", "completed",
+                        output=f"Completeness: {result.get('completeness_score',0)}%. Valid: {result.get('valid')}. {result.get('data_quality_notes','')}",
+                        details=result, confidence=result.get("confidence", 0.90), duration_ms=dur, extra_logs=intake_logs, req=req)
+                    ctx["intake"] = result
+                elif agent_name == "eligibility":
+                    eligible = result.get("eligible", True)
+                    _save_run(db, req.id, "eligibility", "completed",
+                        output=f"{'ELIGIBLE' if eligible else 'NOT ELIGIBLE'}. "
+                               f"Coverage: {result.get('coverage_type')} ({result.get('coverage_percentage')}%). "
+                               f"{result.get('eligibility_summary','')}",
+                        details=result, confidence=result.get("confidence", 0.88), duration_ms=dur, extra_logs=elig_logs, req=req)
+                    ctx["eligibility"] = result
+                elif agent_name == "risk":
+                    req.risk_score = result["risk_score"]
+                    db.commit()
+                    _save_run(db, req.id, "risk", "completed",
+                        output=f"Risk Score: {result['risk_score']} ({result.get('risk_level','').upper()}). "
+                               f"Priority: {result.get('priority')}. "
+                               f"Components: Severity={result['severity_score']}, Delay={result['delay_factor_score']}, Age={result['age_factor_score']}. "
+                               f"{result.get('risk_reasoning','')[:200]}",
+                        details=result, confidence=result.get("confidence", 0.90), duration_ms=dur, extra_logs=risk_logs, req=req)
+                    ctx["risk"] = result
 
-        _log_progress(db, req.id, "orchestrator", "Decision complete — routing to Communication Agent")
+        # ── Step 3: Policy Grounding (uses pre-retrieved RAG + eligibility) ────
+        _log_progress(db, req.id, "orchestrator", "Routing to Policy Agent")
+        run_policy(db, req, ctx)
+
+        # ── Step 4: Deterministic Decision Engine (zero LLM, <10ms) ───────────
+        _log_progress(db, req.id, "orchestrator", "Running deterministic Decision Engine")
+        run_decision(db, req, ctx)
+
+        # ── Step 5: Communication & Payment ───────────────────────────────────
+        _log_progress(db, req.id, "orchestrator", "Routing to Communication Agent")
         run_communication(db, req, ctx)
 
-        _log_progress(db, req.id, "orchestrator", "Communication complete — routing to Payment Agent")
+        _log_progress(db, req.id, "orchestrator", "Routing to Payment Agent")
         run_payment(db, req, ctx)
 
         _log_progress(db, req.id, "orchestrator", "Pipeline complete — all agents finished")
         dur = int((time.time() - t_start) * 1000)
         _save_run(db, req.id, "orchestrator", "completed",
                   output="Pipeline completed successfully",
-                  confidence=1.0, duration_ms=dur)
+                  confidence=1.0, duration_ms=dur, req=req)
     except Exception as e:
         _log_progress(db, req.id, "orchestrator", f"Pipeline error: {str(e)[:200]}")
         dur = int((time.time() - t_start) * 1000)
         _save_run(db, req.id, "orchestrator", "error",
-                  output=f"Pipeline failed: {str(e)[:500]}", duration_ms=dur)
+                  output=f"Pipeline failed: {str(e)[:500]}", duration_ms=dur, req=req)
         req.status = "escalated"
         req.final_summary = f"Pipeline error — escalated for manual review: {str(e)[:300]}"
         req.plain_english_summary = "Your request has been escalated for manual review due to a processing issue. Our team will contact you within 24 hours."
         db.commit()
+        _emit_event(req, req.id, "orchestrator", "error", str(e)[:200])
     finally:
-        # Clean up any "active" placeholder rows that were never resolved.
-        # This happens when the process crashes between _mark_active and
-        # _save_run, leaving orphan rows that show an agent as perpetually
-        # running in the UI.
         orphans = db.query(AgentRun).filter(
             AgentRun.request_id == req.id,
             AgentRun.status == "active",
@@ -1003,4 +1249,5 @@ def run_pipeline(db: Session, req: PARequest):
             db.commit()
 
     db.refresh(req)
+    _emit_event(req, req.id, "orchestrator", "completed", f"Final status: {req.status}")
     return req

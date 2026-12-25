@@ -438,33 +438,46 @@ POLICY_CORPUS: list[dict] = [
 
 
 # ── ChromaDB vector store (with keyword fallback) ──────────────────────────────
+import threading as _threading
+_chroma_lock = _threading.Lock()
 _chroma_client = None
 _collection = None
 _use_fallback = False
 
 def _get_collection():
     global _chroma_client, _collection, _use_fallback
-    if _collection is not None:
+    if _collection is not None or _use_fallback:
         return _collection
 
-    try:
-        import chromadb
-        from chromadb.config import Settings as ChromaSettings
-        persist_dir = os.environ.get("CHROMA_PERSIST_DIR", "/tmp/insurcare_chroma")
-        _chroma_client = chromadb.PersistentClient(
-            path=persist_dir,
-            settings=ChromaSettings(anonymized_telemetry=False),
-        )
-        _collection = _chroma_client.get_or_create_collection(
-            name="policy_clauses",
-            metadata={"hnsw:space": "cosine"},
-        )
-        if _collection.count() == 0:
-            _seed_collection(_collection)
-    except Exception:
-        _use_fallback = True
+    with _chroma_lock:
+        if _collection is not None or _use_fallback:
+            return _collection
+        if os.environ.get("DISABLE_CHROMA", "").lower() in ("1", "true", "yes"):
+            _use_fallback = True
+            return None
+        try:
+            import chromadb
+            from chromadb.config import Settings as ChromaSettings
+            persist_dir = os.environ.get("CHROMA_PERSIST_DIR", "/tmp/insurcare_chroma")
+            _chroma_client = chromadb.PersistentClient(
+                path=persist_dir,
+                settings=ChromaSettings(anonymized_telemetry=False),
+            )
+            _collection = _chroma_client.get_or_create_collection(
+                name="policy_clauses",
+                metadata={"hnsw:space": "cosine"},
+            )
+            if _collection.count() == 0:
+                _seed_collection(_collection)
+        except Exception:
+            _use_fallback = True
 
     return _collection  # may be None — callers handle fallback
+
+
+def preload_rag():
+    """Warm up the ChromaDB collection in advance so first PA request has zero cold-start lag."""
+    _get_collection()
 
 
 def _seed_collection(col):

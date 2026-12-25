@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   CheckCircle2, XCircle, AlertTriangle, IndianRupee, ShieldCheck,
   FileText, ArrowLeft, Loader2, TrendingUp, AlertCircle, ArrowRight,
-  ClipboardList, Phone, Clock, ShieldAlert, ThumbsUp, Terminal
+  ClipboardList, Phone, Clock, ShieldAlert, ThumbsUp, Terminal, Upload, X
 } from 'lucide-react';
 import DashboardLayout from '@/components/DashboardLayout';
 import { Button } from '@/components/ui/button';
@@ -71,24 +71,57 @@ export default function ResultPage() {
   const [appealExplanation, setAppealExplanation] = useState('');
   const [submittingAppeal, setSubmittingAppeal] = useState(false);
   const [showResubmit, setShowResubmit] = useState(false);
+  const [resubmitFiles, setResubmitFiles] = useState<File[]>([]);
   const [expandedStages, setExpandedStages] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (!id) return;
-    const fetch = async () => {
+    let cancelled = false;
+    const fetchReq = async () => {
       try {
         const data = await api.getRequest(id);
+        if (cancelled) return;
         setReq(data);
         if (['approved', 'rejected', 'denied', 'escalated', 'partially_approved', 'requires_information',
              'appeal_submitted', 'appeal_rejected', 'appeal_approved', 'human_review'].includes(data.status)) {
           setPolling(false);
         }
       } catch (e) { console.error(e); }
-      finally { setLoading(false); }
+      finally { if (!cancelled) setLoading(false); }
     };
-    fetch();
-    const interval = setInterval(() => { if (polling) fetch(); }, 3000);
-    return () => clearInterval(interval);
+    fetchReq();
+
+    if (!polling) return () => { cancelled = true; };
+
+    let ws: WebSocket | null = null;
+    let wsConnected = false;
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
+    if (token && typeof WebSocket !== 'undefined') {
+      try {
+        const wsBase = (import.meta.env.VITE_API_URL || 'http://localhost:8000')
+          .replace('http://', 'ws://')
+          .replace('https://', 'wss://');
+        ws = new WebSocket(`${wsBase}/ws/request-status/${id}?token=${encodeURIComponent(token)}`);
+        ws.onopen = () => { wsConnected = true; };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg?.type === 'status_update') fetchReq();
+          } catch { fetchReq(); }
+        };
+        ws.onclose = () => { wsConnected = false; };
+      } catch { /* fallback to polling */ }
+    }
+
+    const interval = setInterval(() => {
+      if (polling && !wsConnected) fetchReq();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      if (ws) { try { ws.close(); } catch {} }
+    };
   }, [id, polling]);
 
   /* auto-scroll processing list to the currently active agent */
@@ -175,10 +208,15 @@ export default function ResultPage() {
   const handleResubmit = async () => {
     setSubmittingDecision(true);
     try {
+      if (resubmitFiles.length > 0) {
+        await api.verifyDocuments(id!, resubmitFiles);
+      }
       const updated = await api.resubmitRequest(id!);
       setReq(updated);
+      setResubmitFiles([]);
       setShowResubmit(false);
-      toast({ title: 'Resubmitted', description: 'Request is back in processing.' });
+      setPolling(true);
+      toast({ title: 'Resubmitted', description: 'Documents verified and request is back in processing.' });
     } catch (e: any) {
       toast({ title: 'Error', description: e?.body?.detail || e?.message || 'Failed', variant: 'destructive' });
     } finally {
@@ -355,7 +393,19 @@ export default function ResultPage() {
                     <div>
                       <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest mb-1">Insurance Claim</p>
                       <h1 className={`text-4xl font-black ${isApproved ? 'text-success' : isDenied ? 'text-destructive' : 'text-warning'}`}>
-                        {isApproved ? 'APPROVED' : isDenied ? 'DENIED' : 'ESCALATED'}
+                        {isApproved
+                          ? 'APPROVED'
+                          : isDenied
+                          ? 'DENIED'
+                          : req.status === 'partially_approved'
+                          ? 'PARTIALLY APPROVED'
+                          : req.status === 'requires_information'
+                          ? 'INFO REQUIRED'
+                          : req.status === 'human_review'
+                          ? 'HUMAN REVIEW'
+                          : req.status === 'appeal_submitted'
+                          ? 'APPEAL SUBMITTED'
+                          : 'ESCALATED'}
                       </h1>
                       <p className="text-muted-foreground text-sm mt-1">
                         {req.request_code} · {req.patient_name} · {req.procedure_name}
@@ -796,24 +846,78 @@ export default function ResultPage() {
                 </div>
               )}
 
-              {/* ── Resubmit Button (Hospital, requires_information) ── */}
+              {/* ── Missing Information & Inline Upload/Resubmit (Hospital, requires_information) ── */}
               {!isInsurer && req.status === 'requires_information' && (
-                <div className="mt-6">
+                <div className="bg-warning/5 rounded-2xl p-6 border border-warning/20 mt-6 space-y-4">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-5 h-5 text-warning" />
+                    <h3 className="font-bold text-foreground">Additional Information Required</h3>
+                  </div>
+                  {req.info_request_message && (
+                    <p className="text-sm text-foreground bg-background/60 rounded-xl p-3 border border-border/50">
+                      {req.info_request_message}
+                    </p>
+                  )}
+                  {(req.missing_information?.length > 0 || req.info_request_details?.length > 0) && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Missing Items</p>
+                      {[...(req.missing_information || []), ...(req.info_request_details || [])].map((item: string, i: number) => (
+                        <div key={i} className="flex items-start gap-2 p-3 rounded-xl bg-warning/5 border border-warning/10">
+                          <XCircle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
+                          <span className="text-sm text-foreground">{item}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <label className="flex items-center justify-center gap-2 border-2 border-dashed border-border hover:border-secondary/50 rounded-xl p-4 cursor-pointer text-sm text-muted-foreground transition-colors">
+                      <Upload className="w-4 h-4 text-secondary" />
+                      <span>Attach missing medical/diagnostic PDFs (optional)</span>
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf,.jpg,.jpeg,.png"
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files) {
+                            setResubmitFiles(prev => [...prev, ...Array.from(e.target.files!)]);
+                          }
+                        }}
+                      />
+                    </label>
+                    {resubmitFiles.length > 0 && (
+                      <div className="space-y-1.5">
+                        {resubmitFiles.map((f, idx) => (
+                          <div key={idx} className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-muted/50 text-xs">
+                            <span className="font-mono text-foreground">{f.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => setResubmitFiles(prev => prev.filter((_, i) => i !== idx))}
+                              className="text-muted-foreground hover:text-destructive"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <Button className="gradient-accent text-secondary-foreground border-0 gap-2" onClick={handleResubmit} disabled={submittingDecision}>
                     {submittingDecision ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowRight className="w-4 h-4" />}
-                    Resubmit for Processing
+                    {resubmitFiles.length > 0 ? 'Upload Documents & Resubmit' : 'Resubmit for Processing'}
                   </Button>
                 </div>
               )}
 
-              {/* Missing Information — when requires_information */}
-              {req.status === 'requires_information' && req.missing_information?.length > 0 && (
+              {/* Missing Information summary for Insurer when requires_information */}
+              {isInsurer && req.status === 'requires_information' && req.missing_information?.length > 0 && (
                 <div className="bg-warning/5 rounded-2xl p-6 border border-warning/20 mt-6">
                   <div className="flex items-center gap-2 mb-4">
                     <AlertCircle className="w-5 h-5 text-warning" />
                     <h3 className="font-bold text-foreground">Missing Information</h3>
                   </div>
-                  <p className="text-sm text-muted-foreground mb-3">Please upload the following documents and resubmit:</p>
                   <div className="space-y-2">
                     {req.missing_information.map((item: string, i: number) => (
                       <div key={i} className="flex items-start gap-2 p-3 rounded-xl bg-warning/5 border border-warning/10">
@@ -822,11 +926,6 @@ export default function ResultPage() {
                       </div>
                     ))}
                   </div>
-                  <Link to="/submit">
-                    <Button className="mt-4 gradient-accent text-secondary-foreground border-0 gap-2" size="sm">
-                      Upload Documents & Resubmit <ArrowRight className="w-4 h-4" />
-                    </Button>
-                  </Link>
                 </div>
               )}
 
@@ -880,6 +979,37 @@ export default function ResultPage() {
                           {run.output && <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{run.output}</p>}
                         </div>
                       </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Agent Pipeline Status — hospital only (simplified pill row, no internal details) */}
+              {!isInsurer && req.agent_runs?.length > 0 && (
+                <div className="bg-card rounded-2xl p-6 shadow-card">
+                  <div className="flex items-center gap-2 mb-4">
+                    <Clock className="w-5 h-5 text-secondary" />
+                    <h3 className="font-bold text-foreground">Agent Pipeline Status</h3>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {Object.values(
+                      req.agent_runs.reduce((acc: Record<string, any>, run: any) => {
+                        if (!acc[run.agent_id] || run.id > acc[run.agent_id].id) acc[run.agent_id] = run;
+                        return acc;
+                      }, {})
+                    ).map((run: any) => (
+                      <span
+                        key={run.id}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold capitalize border ${
+                          run.status === 'completed'
+                            ? 'bg-success/10 text-success border-success/20'
+                            : run.status === 'error'
+                            ? 'bg-destructive/10 text-destructive border-destructive/20'
+                            : 'bg-secondary/10 text-secondary border-secondary/20'
+                        }`}
+                      >
+                        {run.status === 'completed' ? '✓' : run.status === 'error' ? '✗' : '…'} {run.agent_id}
+                      </span>
                     ))}
                   </div>
                 </div>

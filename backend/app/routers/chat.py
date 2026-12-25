@@ -28,18 +28,22 @@ async def chat(req: ChatRequest, user: User = Depends(get_current_user)):
 
     contents = [{"role": m.role, "parts": [{"text": m.content}]} for m in req.messages]
 
-    async with httpx.AsyncClient(timeout=60) as c:
-        r = await c.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent",
-            params={"key": key},
-            json={
-                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "contents": contents,
-                "generationConfig": {"maxOutputTokens": 1000},
-            },
-        )
-        if not r.is_success:
-            raise HTTPException(502, f"Gemini API error: {r.status_code}")
-        data = r.json()
-        text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-        return ChatResponse(reply=text or "Sorry, I encountered an error. Please try again.")
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    last_status = 502
+    async with httpx.AsyncClient(timeout=45) as c:
+        for m in models:
+            r = await c.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+                params={"key": key},
+                json={
+                    "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": contents,
+                    "generationConfig": {"maxOutputTokens": 1000},
+                },
+            )
+            if r.is_success:
+                data = r.json()
+                text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                return ChatResponse(reply=text or "Sorry, I encountered an error. Please try again.")
+            last_status = r.status_code
+        raise HTTPException(502, f"Gemini API error: {last_status}")

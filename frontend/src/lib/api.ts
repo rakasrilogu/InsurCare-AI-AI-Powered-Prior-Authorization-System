@@ -41,6 +41,7 @@ export const UserSchema = z.object({
   hospital: z.string().nullable().optional(),
   company_name: z.string().nullable().optional(),
   specialization: z.string().nullable().optional(),
+  is_verified: z.boolean().optional(),
 });
 export type User = z.infer<typeof UserSchema>;
 

@@ -10,6 +10,7 @@ interface User {
   hospital?:      string;
   company_name?:  string;
   specialization?: string;
+  is_verified?:   boolean;
 }
 
 interface SignupData {

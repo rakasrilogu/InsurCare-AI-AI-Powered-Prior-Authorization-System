@@ -37,31 +37,44 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('all');
 
-  const fetchDashboardData = () => {
-    Promise.all([
+  const fetchDashboardData = (fullRefresh: boolean = true) => {
+    const calls: Promise<any>[] = [
       api.listRequests(),
-      api.analytics(),
-      api.analyticsWeekly(),
-      api.listNotifications(),
       api.unreadNotificationCount(),
-    ])
-      .then(([reqs, stats, weekly, notifs, unread]) => {
+    ];
+    if (fullRefresh) {
+      calls.push(api.analytics(), api.analyticsWeekly(), api.listNotifications());
+    }
+    Promise.all(calls)
+      .then(([reqs, unread, stats, weekly, notifs]) => {
         setRequests(reqs);
-        setAnalytics(stats);
-        setWeeklyData(weekly);
-        setNotifications(notifs);
         setUnreadCount(unread.count);
+        if (fullRefresh) {
+          setAnalytics(stats);
+          setWeeklyData(weekly);
+          setNotifications(notifs);
+        }
       })
       .catch(console.error)
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
-    fetchDashboardData();
-    // Auto-poll every 5 seconds to keep dashboard claims, review queue, and stats real-time
-    const interval = setInterval(fetchDashboardData, 5000);
-    return () => clearInterval(interval);
+    fetchDashboardData(true);
   }, []);
+
+  const hasActiveRequests = requests.some(r =>
+    r.status === 'processing' || r.status === 'pending' || r.status === 'resubmitted'
+  );
+
+  useEffect(() => {
+    const ms = hasActiveRequests ? 5000 : 25000;
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchDashboardData(!hasActiveRequests);
+    }, ms);
+    return () => clearInterval(interval);
+  }, [hasActiveRequests]);
 
   const role = user?.role || 'hospital';
   const welcome = WELCOME[role] || WELCOME.hospital;
@@ -71,7 +84,7 @@ export default function DashboardPage() {
   const total = requests.length;
   const approved = requests.filter(r => r.status === 'approved').length;
   const rejected = requests.filter(r => r.status === 'rejected' || r.status === 'denied').length;
-  const processing = requests.filter(r => r.status === 'processing' || r.status === 'pending').length;
+  const processing = requests.filter(r => r.status === 'processing' || r.status === 'pending' || r.status === 'resubmitted').length;
   const requiresInfo = requests.filter(r => r.status === 'requires_information').length;
   const escalated = requests.filter(r => r.status === 'escalated' || r.status === 'human_review').length;
   const approvalRate = total > 0 ? Math.round((approved / total) * 100) : 0;
@@ -257,6 +270,17 @@ export default function DashboardPage() {
             {/* ── Insurer Dashboard ── */}
             {isInsurer && (
               <>
+                {user?.is_verified === false && (
+                  <div className="bg-warning/10 border border-warning/30 rounded-2xl p-4 flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-warning mt-0.5 shrink-0" />
+                    <div>
+                      <p className="text-sm font-semibold text-foreground">Account Pending Verification</p>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        Your insurer account must be verified by a hospital administrator before you can approve, deny, request info, or disburse payments.
+                      </p>
+                    </div>
+                  </div>
+                )}
                 {/* Summary Cards */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   <StatCard title="Total Claims" value={total} icon={FileText} />

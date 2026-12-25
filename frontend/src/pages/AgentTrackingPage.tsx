@@ -46,21 +46,8 @@ export default function AgentTrackingPage() {
 
   useEffect(load, []);
 
-  useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (!token) return;
-    const wsBase = (import.meta.env.VITE_API_URL || "http://localhost:8000")
-      .replace("http://", "ws://")
-      .replace("https://", "wss://");
-
-    const socket = new WebSocket(`${wsBase}/ws/agent-runs?token=${encodeURIComponent(token)}`);
-
-    socket.onmessage = () => {
-      load();
-    };
-
-    return () => socket.close();
-  }, []);
+  // Live updates are handled by the mounted <LiveAgentPanel /> WebSocket stream,
+  // avoiding duplicate WebSocket connections and redundant /api/requests polls.
 
   // Compute per-agent stats from all agent_runs
   const agentStats: Record<string, { total: number; completed: number; errors: number; totalMs: number; totalConf: number; confCount: number }> = {};

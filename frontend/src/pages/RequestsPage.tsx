@@ -8,7 +8,19 @@ import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 
-const STATUSES = ['all', 'pending', 'processing', 'approved', 'rejected', 'escalated'];
+const STATUSES = [
+  'all',
+  'pending',
+  'processing',
+  'requires_information',
+  'resubmitted',
+  'human_review',
+  'approved',
+  'partially_approved',
+  'rejected',
+  'appeal_submitted',
+  'escalated',
+];
 
 export default function RequestsPage() {
   const [requests, setRequests] = useState<any[]>([]);
@@ -60,7 +72,7 @@ export default function RequestsPage() {
                 className={`px-4 py-2 rounded-lg text-xs font-medium transition-all capitalize ${
                   statusFilter === s ? 'bg-secondary text-secondary-foreground' : 'bg-muted text-muted-foreground hover:bg-muted/70'
                 }`}>
-                {s === 'all' ? 'All' : s}
+                {s === 'all' ? 'All' : s.replace(/_/g, ' ')}
               </button>
             ))}
           </div>
