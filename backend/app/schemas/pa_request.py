@@ -115,6 +115,7 @@ class PARequestOut(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+    hospital_name: str | None = None
     agent_runs: list[AgentRunOut] = []
     class Config:
         from_attributes = True

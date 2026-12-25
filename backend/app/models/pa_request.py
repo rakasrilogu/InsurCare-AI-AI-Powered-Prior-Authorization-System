@@ -94,4 +94,5 @@ class PARequest(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+    user = relationship("User", foreign_keys=[user_id])
     agent_runs = relationship("AgentRun", back_populates="request", cascade="all, delete-orphan")

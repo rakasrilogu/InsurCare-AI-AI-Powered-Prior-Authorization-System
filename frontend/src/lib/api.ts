@@ -108,28 +108,40 @@ export const PARequestSchema = z.object({
   dispute_reason: z.string().nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
+  hospital_name: z.string().nullable().optional(),
   agent_runs: z.array(AgentRunSchema).default([]),
 });
 export type PARequest = z.infer<typeof PARequestSchema>;
 
 export const AnalyticsSummarySchema = z.object({
-  total: z.number(),
-  approved: z.number(),
-  rejected: z.number(),
-  escalated: z.number(),
-  processing: z.number(),
-  avg_confidence: z.number().nullable().optional(),
-  avg_risk_score: z.number().nullable().optional(),
-  avg_approved_amount_inr: z.number().nullable().optional(),
+  total_requests: z.number(),
+  by_status: z.record(z.number()),
+  avg_confidence: z.number().optional().default(0),
+  avg_risk: z.number().optional().default(0),
+  avg_processing_seconds: z.number().optional().default(0),
+  total_approved_amount_inr: z.number().optional().default(0),
+  approval_rate: z.number().optional().default(0),
+  denial_rate: z.number().optional().default(0),
+  auto_decision_rate: z.number().optional(),
+  document_completeness_rate: z.number().optional().default(0),
+  sla_compliance_rate: z.number().optional().default(0),
+  insurer_distribution: z.array(z.object({
+    name: z.string(),
+    count: z.number(),
+    value: z.number(),
+  })).optional().default([]),
+  processing_time_trend: z.array(z.object({
+    day: z.string(),
+    seconds: z.number(),
+  })).optional().default([]),
 });
 export type AnalyticsSummary = z.infer<typeof AnalyticsSummarySchema>;
 
 export const AnalyticsWeeklyItemSchema = z.object({
-  week: z.string(),
+  day: z.string(),
   approved: z.number(),
-  rejected: z.number(),
-  escalated: z.number(),
-  total: z.number(),
+  denied: z.number(),
+  review: z.number(),
 });
 export type AnalyticsWeeklyItem = z.infer<typeof AnalyticsWeeklyItemSchema>;
 

@@ -122,6 +122,11 @@ def _scope_response(req, user, summary_only: bool = False) -> PARequestOut:
     to keep list responses fast; full detail is returned by GET /api/requests/{id}.
     """
     out = PARequestOut.model_validate(req)
+    try:
+        if getattr(req, "user", None) and req.user.hospital:
+            out.hospital_name = req.user.hospital
+    except Exception:
+        pass
     if user.role == "hospital":
         out.policy_clauses_cited = []
         for run in out.agent_runs:
@@ -201,7 +206,7 @@ def list_requests(
         q = q.filter(False)
 
     rows = (
-        q.options(selectinload(PARequest.agent_runs))
+        q.options(selectinload(PARequest.agent_runs), selectinload(PARequest.user))
         .order_by(PARequest.created_at.desc())
         .limit(200)
         .all()
@@ -217,7 +222,7 @@ def get_request(
 ):
     req = (
         db.query(PARequest)
-        .options(selectinload(PARequest.agent_runs))
+        .options(selectinload(PARequest.agent_runs), selectinload(PARequest.user))
         .filter(PARequest.id == request_id)
         .first()
     )
