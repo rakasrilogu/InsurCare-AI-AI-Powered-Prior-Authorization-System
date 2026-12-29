@@ -106,6 +106,12 @@ def _call_claude(model: str, system: str, user_msg: str, max_tokens: int = 1500,
         for retry_idx in range(max_retries_per_model + 1):
             if not llm_rate_limiter.acquire(timeout=30.0):
                 raise RuntimeError("LLM rate limiter timeout — API capacity saturated.")
+            gen_config: dict = {
+                "maxOutputTokens": max_tokens,
+                "responseMimeType": "application/json",
+            }
+            if "2.5" in m_name:
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
             try:
                 r = _HTTP_CLIENT.post(
                     cur_url,
@@ -113,7 +119,7 @@ def _call_claude(model: str, system: str, user_msg: str, max_tokens: int = 1500,
                     json={
                         "system_instruction": {"parts": [{"text": system}]},
                         "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-                        "generationConfig": {"maxOutputTokens": max_tokens},
+                        "generationConfig": gen_config,
                     },
                     headers={"content-type": "application/json"},
                 )
@@ -603,16 +609,30 @@ List every clause ID that is relevant in matched_clauses or exclusions_triggered
         result = _parse_json(_call_claude(REASONING_MODEL, SYSTEM, prompt, max_tokens=4096, db=db, request_id=req.id, agent_id="policy"))
     except Exception as e:
         _log_progress(db, req.id, "policy", f"LLM analysis failed, falling back to RAG metadata: {e}")
-        any_coverage = next((c for c in clauses if c["covered"]), None)
-        any_exclusion = next((c for c in clauses if c["clause_type"] == "exclusion"), None)
+        req_text = f"{req.procedure_name} {req.diagnosis or ''} {req.clinical_justification}".lower()
+        def _clause_relevant(c: dict) -> bool:
+            words = [w.strip(".,;:()-").lower() for w in c.get("text", "").split() if len(w.strip(".,;:()-")) > 4]
+            return any(w in req_text for w in words[:12])
+
+        matched_cov = [c for c in clauses if c["covered"]]
+        matched_excl = [c for c in clauses if c["clause_type"] == "exclusion" and _clause_relevant(c)]
+        # Only trigger exclusion in fallback if it actually matches the procedure text (not unrelated dental/cosmetic clauses)
+        proc_lower = (req.procedure_name or "").lower()
+        matched_excl = [
+            c for c in matched_excl
+            if any(k in proc_lower for k in ("dental", "cosmetic", "aesthetic", "implant", "whitening", "teeth", "braces"))
+            and "accident" not in (req.clinical_justification or "").lower()
+        ]
+        any_coverage = matched_cov[0] if matched_cov else None
         result = {
-            "covered": bool(any_coverage) and not any_exclusion,
+            "covered": bool(any_coverage) and not matched_excl,
             "coverage_basis": any_coverage["text"][:200] if any_coverage else "No matching coverage clause",
-            "matched_clauses": [c["clause_id"] for c in clauses if c["covered"]],
-            "exclusions_triggered": [c["clause_id"] for c in clauses if c["clause_type"] == "exclusion"],
+            "matched_clauses": [c["clause_id"] for c in matched_cov],
+            "exclusions_triggered": [c["clause_id"] for c in matched_excl],
             "medical_necessity_met": bool(any_coverage),
             "medical_necessity_evidence": "Derived from retrieved clauses (LLM fallback)",
-            "conservative_treatment_required": False, "conservative_treatment_documented": False,
+            "conservative_treatment_required": False,
+            "conservative_treatment_documented": False,
             "approved_amount_inr": 0, "coverage_limit_inr": 0, "uncovered_amount_inr": 0,
             "policy_notes": f"LLM call failed; coverage derived from RAG metadata. {e}",
             "confidence": 0.65,

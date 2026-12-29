@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24
     JWT_REFRESH_EXPIRE_DAYS: int = 30
-    CORS_ORIGINS: str = "http://localhost:5173,http://localhost:8080,http://localhost:3000"
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://localhost:3000"
     GEMINI_API_KEY: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
