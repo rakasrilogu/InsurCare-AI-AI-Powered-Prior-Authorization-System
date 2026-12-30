@@ -293,9 +293,17 @@ def human_review_decision(
     req.decision = body.decision
     req.human_review_requested = False
 
-    # Apply override amount if provided
+    # Apply override amount if provided, or restore deterministic amount if currently 0
     if body.approved_amount_inr is not None and body.decision in ("approved", "partially_approved"):
         req.approved_amount_inr = body.approved_amount_inr
+    elif body.decision == "approved" and not req.approved_amount_inr:
+        from ..agents.policy_rag import lookup_procedure_cost
+        cost = lookup_procedure_cost(req.procedure_code, req.procedure_name)
+        si = float(req.sum_insured or 0)
+        ded = float(req.deductible or 0)
+        cov = float(req.coverage_pct or req.coverage_percentage or 80) / 100.0
+        if si > 0:
+            req.approved_amount_inr = max(0, round(min(si, cost) * cov - ded))
 
     # Set status
     status_map = {
@@ -721,6 +729,16 @@ def insurer_decision(
     if body.decision == "approved":
         req.status = "approved"
         req.approval_reasons = [body.reason] if body.reason else req.approval_reasons
+        if body.approved_amount_inr is not None:
+            req.approved_amount_inr = body.approved_amount_inr
+        elif not req.approved_amount_inr:
+            from ..agents.policy_rag import lookup_procedure_cost
+            cost = lookup_procedure_cost(req.procedure_code, req.procedure_name)
+            si = float(req.sum_insured or 0)
+            ded = float(req.deductible or 0)
+            cov = float(req.coverage_pct or req.coverage_percentage or 80) / 100.0
+            if si > 0:
+                req.approved_amount_inr = max(0, round(min(si, cost) * cov - ded))
         req.payment_status = "pending_insurer_approval"
     elif body.decision == "denied":
         req.status = "rejected"

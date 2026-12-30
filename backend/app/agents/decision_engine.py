@@ -390,8 +390,8 @@ class DecisionEngine:
 
         # High risk
         risk = self.evidence.risk
-        if risk.risk_score >= RISK_ELEVATED_THRESHOLD:
-            reasons.append(f"Risk score ({risk.risk_score:.0f}) is elevated.")
+        if risk.risk_score >= RISK_HIGH_THRESHOLD:
+            reasons.append(f"Risk score ({risk.risk_score:.0f}) is high (>= {RISK_HIGH_THRESHOLD:.0f}).")
 
         # Document issues
         docs = self.evidence.documents
